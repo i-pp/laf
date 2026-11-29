@@ -108,7 +108,33 @@ class SetupTests(unittest.TestCase):
             reference=REFERENCE, manifest_digest=DIGEST, layer_digest=MODEL_BLOB,
             layer_bytes=124, total_bytes=len(MANIFEST)+170, quantization="Q4_K_M",
             license="apache-2.0", model_card_revision=CARD["sha"],
-            review_url="https://example.test/review/fixture")
+            review_url="https://example.test/review/fixture", runtime_evidence="fixture")
+
+    def test_shipped_pin_is_opt_in_and_policy_scoped_to_cpu_smoke(self):
+        self.assertEqual(set(model_setup.REVIEWED_TAG_PINS), {MODEL})
+        pin = model_setup.REVIEWED_TAG_PINS[MODEL]
+        self.assertEqual(pin.reference, REFERENCE)
+        self.assertEqual(pin.runtime_evidence, "isolated_cpu_smoke")
+        self.assertTrue(pin.review_url.endswith("/docs/laf-model-management.md"))
+        observed = {
+            "artifact": {"reference": REFERENCE, "digest": pin.manifest_digest,
+                         "license": "apache-2.0"},
+            "model_layer": {"digest": pin.layer_digest, "size_bytes": 105454144},
+            "manifest_total_bytes": 105467868,
+            "quantization": "Q4_K_M",
+            "artifact_identity": {},
+        }
+        with patch.object(model_setup, "artifact", return_value=observed) as metadata, \
+             patch.object(model_setup, "OllamaHTTP", side_effect=AssertionError("engine")), \
+             patch.object(cli, "request", side_effect=AssertionError("Router")):
+            rc, result = self.invoke("reviewed-artifacts")
+        self.assertEqual(rc, 0, result)
+        metadata.assert_called_once_with(MODEL)
+        candidate, = result["artifacts"]
+        self.assertEqual(candidate["artifact_identity"]["reviewed_runtime_evidence"],
+                         "isolated_cpu_smoke")
+        self.assertEqual(result["selectable"], "not_queried")
+        self.assertFalse(self.conf.exists())
 
     def test_no_reviewed_pins_perform_no_network_or_owner_operations(self):
         with patch.object(model_setup, "REVIEWED_TAG_PINS", {}, create=True), \

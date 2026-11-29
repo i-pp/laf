@@ -22,6 +22,7 @@
 # Modified 2026-11-24: report verified registry bytes for reviewed artifact mappings.
 # Modified 2026-11-28: share GGUF verification between Modelfile preparation and registry import.
 # Modified 2026-11-28: separate reviewed manifest matches from mutable tag observations.
+# Modified 2026-11-29: list the opt-in SmolLM2 CPU candidate after exact review.
 
 """Owner-side model selection for LAF onboarding."""
 
@@ -73,6 +74,7 @@ class ReviewedTagPin:
     license: str
     model_card_revision: str
     review_url: str
+    runtime_evidence: str
 
     def matches(self, observation):
         artifact = observation["artifact"]
@@ -85,7 +87,22 @@ class ReviewedTagPin:
 
 # Populate only after approval of the full, independently cited review evidence.
 # A resolved mutable tag or a local runtime observation is not a review.
-REVIEWED_TAG_PINS: dict[str, ReviewedTagPin] = {}
+REVIEWED_TAG_PINS: dict[str, ReviewedTagPin] = {
+    "HuggingFaceTB/SmolLM2-135M-Instruct": ReviewedTagPin(
+        reference="smollm2:135m-instruct-q4_K_M",
+        manifest_digest="sha256:fd316850965252d917ac2bf811adef10ba91e129e5f2809f2a24a8501ff73e4f",
+        layer_digest="sha256:8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684",
+        layer_bytes=105_454_144,
+        total_bytes=105_467_868,
+        quantization="Q4_K_M",
+        license="apache-2.0",
+        model_card_revision="12fd25f77366fa6b3b4b768ec3050bf629380bac",
+        review_url=("https://github.com/i-pp/laf/blob/"
+                    "9c079c290edf624f1e1b83a61c26406e81b45b69/"
+                    "docs/laf-model-management.md"),
+        runtime_evidence="isolated_cpu_smoke",
+    ),
+}
 
 
 def _get(host, path, media):
@@ -252,6 +269,7 @@ def reviewed_artifacts():
             reviewed_manifest_digest=pin.manifest_digest,
             reviewed_model_card_revision=pin.model_card_revision,
             review_url=pin.review_url,
+            reviewed_runtime_evidence=pin.runtime_evidence,
         )
         matches.append(observed)
     if not REVIEWED_TAG_PINS:

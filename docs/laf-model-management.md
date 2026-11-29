@@ -178,8 +178,9 @@ engine inventory. `loaded_state: not_queried` must not be read as "unloaded."
   lists only reviewed records whose full manifest SHA-256 still matches the
   bytes returned by the public tag, with the recorded metadata and review
   link. A changed tag or unavailable metadata is reported separately, not
-  as an offer or as a verified match. No reviewed records ship in this
-  change; `no_reviewed_pins` makes no requests. Even a match proves neither
+  as an offer or as a verified match. The only initial entry is the
+  [SmolLM2 CPU candidate](#smollm2-135m-cpu-candidate); listing it changes no
+  default or installed model. An empty catalog makes no requests. Even a match proves neither
   retrieval by digest nor availability after the metadata check: Ollama
   still pulls by tag, and the explicit download verifies the final digest.
   This catalog does not change the existing owner-selected exact-digest
