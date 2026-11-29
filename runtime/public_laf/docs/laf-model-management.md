@@ -30,6 +30,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-11-25: distinguish installed selection from optional registry tracking. -->
 <!-- Modified 2026-11-28: document standalone GGUF file registration in place. -->
 <!-- Modified 2026-11-28: document the separate reviewed manifest view. -->
+<!-- Modified 2026-11-29: record the reviewed SmolLM2 CPU candidate evidence. -->
 
 # LAF model management: offline-tested first slice
 
@@ -177,8 +178,9 @@ engine inventory. `loaded_state: not_queried` must not be read as "unloaded."
   lists only reviewed records whose full manifest SHA-256 still matches the
   bytes returned by the public tag, with the recorded metadata and review
   link. A changed tag or unavailable metadata is reported separately, not
-  as an offer or as a verified match. No reviewed records ship in this
-  change; `no_reviewed_pins` makes no requests. Even a match proves neither
+  as an offer or as a verified match. The only initial entry is the
+  [SmolLM2 CPU candidate](#smollm2-135m-cpu-candidate); listing it changes no
+  default or installed model. An empty catalog makes no requests. Even a match proves neither
   retrieval by digest nor availability after the metadata check: Ollama
   still pulls by tag, and the explicit download verifies the final digest.
   This catalog does not change the existing owner-selected exact-digest
@@ -452,3 +454,38 @@ A complete installable entry still needs evidence for the exact chosen artifact,
 its license and user-required steps, per-file identity/size, engine manifest,
 compatible packaging and persistent store/capacity. No complete built-in entry or
 new runtime-compatibility result is supplied by this source draft.
+
+## SmolLM2 135M CPU candidate
+
+This is an owner-selected CPU candidate, not a default or a claim about coding
+quality, tool calling, Codex dispatch, or GPU/NPU support.
+
+- Upstream: [HuggingFaceTB/SmolLM2-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac), public and ungated, with Apache-2.0 card metadata at that revision.
+- Conversion: [QuantFactory upload](https://huggingface.co/QuantFactory/SmolLM2-135M-Instruct-GGUF/commit/a6b7826ed969c3926a98359e39912af137b464cb). The published Git LFS pointer matches the Ollama model layer digest and size below. The exact converter build, input revision and registry acquisition route are not established.
+- Package: [`smollm2:135m-instruct-q4_K_M`](https://ollama.com/library/smollm2:135m-instruct-q4_K_M). Raw manifest: 1,001 bytes, `sha256:fd316850965252d917ac2bf811adef10ba91e129e5f2809f2a24a8501ff73e4f`. Manifest and unique blobs total 105,467,868 bytes.
+- Published tag metadata was retrieved independently twice and matched byte-for-byte. The evidence review found no blocking discrepancy but did not itself retrieve the raw endpoint or rerun the smoke test.
+- Offline CPU smoke: Ollama 0.40.15 recognized the exact manifest, and its effective template, system and stop settings matched. One synthetic non-stream chat returned HTTP 200 and completed at its 16-token cap. No model is shipped with LAF. The tag remains mutable; digest-addressed retrieval was not verified.
+
+| Descriptor | Bytes | Digest |
+| --- | ---: | --- |
+| v1+json | 564 | `sha256:1fea59ae7deda3b061211ff5683d4d16c2fd69730e4b1860c7911e3faef6a05f` |
+| model | 105,454,144 | `sha256:8030f04528538d47bda434f6f0bdf3952c40a58123e4d5e755332f23731a8684` |
+| system | 68 | `sha256:fbacade46b4da804e0398c339c64b944d4b954452adf77cf050b49420116129e` |
+| template | 675 | `sha256:d502d55c1d609104ae6127aee92eb940e51e15c56dfb26dbd067e2771ee746f1` |
+| license | 11,357 | `sha256:58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd` |
+| params | 59 | `sha256:f02dd72bb2423204352eabc5637b44d79d17f109fdb510a7c51455892aa2d216` |
+
+To reproduce the manifest identity check without fetching weights:
+
+```sh
+set -eu
+manifest=$(mktemp)
+trap 'rm -f -- "$manifest"' EXIT
+curl --proto '=https' --max-time 12 --max-filesize 8192 -fsS \
+  -o "$manifest" 'https://registry.ollama.ai/v2/library/smollm2/manifests/135m-instruct-q4_K_M'
+printf '%s  %s\n' \
+  fd316850965252d917ac2bf811adef10ba91e129e5f2809f2a24a8501ff73e4f "$manifest" | sha256sum -c -
+```
+
+A mismatched response is not the reviewed artifact. The check does not install
+anything or establish current Router availability.
