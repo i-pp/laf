@@ -221,9 +221,105 @@ def sdk_reference(value):
   raise BootstrapError('Existing protected SDK interpreter required; no install')
  return str(path)
 
-def prepare_prefix(prefix,*,sdk_python=None,dry_run=False):
+# Fixed normal-Core topology; all host paths are explicit or below the new prefix.
+ROUTER_MOUNTS={'core.json':('/config/core.json',False),'host-runtime':('/host-lifecycle',False),
+               'core-state':('/core-state',True),'core-runtime':('/core-runtime',True), 'tmp':('/tmp',True)}
+ROUTER_DEVICES=[{'PathOnHost':x,'PathInContainer':x,'CgroupPermissions':'rwm'}
+                for x in ('/dev/kfd','/dev/dri/renderD128')]
+
+def _router_owner_path(value, stage):
+ if type(value) is not str or not value or value.startswith('//') or any(c in value for c in ('\0',',')):
+  raise BootstrapError('Canonical owner Router path required')
+ path=Path(value)
+ if (not path.is_absolute() or path==path.parent or '..' in path.parts or str(path)!=value
+     or path.resolve()!=path or path.is_relative_to(stage) or stage.is_relative_to(path)):
+  raise BootstrapError('Canonical owner Router path outside new stage required')
+ return path
+
+def _router_setup(prefix, descriptor, sha256):
+ # Existing mode-0600, bounded, canonical owner document reader; the raw
+ # descriptor is not copied. Reuse the provider/profile validators.
+ _operator_imports()
+ sys.path.insert(0,str(RUNTIME/'public_laf/inference'))
+ from laf_service.backends import provider_policy
+ from laf_service.core import ServiceError
+ from laf_service.core_backends import configured_selection
+ from laf_service.host_supervisor import reject_core_socket_exposure
+ raw,_=(_read_private_operator_document(descriptor) if sha256 is None
+        else read_operator_document(descriptor,sha256))
+ value=decode(raw);stage=prefix/'router'
+ required={'host_policy','gpu_model'}
+ if type(value) is not dict or not required<=set(value) or set(value)-required-{'npu_enabled','npu_host_dir'}:
+  raise BootstrapError('Exact fresh normal Router descriptor required')
+ host=value['host_policy']
+ if type(host) is not dict or set(host)!={'lease_seconds','generation_lock','ollama','core'}:
+  raise BootstrapError('Explicit normal HostSupervisor policy required')
+ core=host['core'];ollama=host['ollama']
+ if (type(core) is not dict or set(core)!={'container_name','image','owner','uid','gid','network',
+             'memory','memory_swap','nano_cpus','pids_limit','devices'}
+     or type(ollama) is not dict or set(ollama)!={'state_dir','weights','container_name','docker_network','ollama_provider'}):
+  raise BootstrapError('Exact fixed Core and Ollama policies required')
+ if (type(host['lease_seconds']) is not int or not 1<=host['lease_seconds']<=30
+     or type(core['image']) is not str or not re.fullmatch('sha256:[a-f0-9]{64}',core['image'])
+     or len(set(core['image'][7:]))==1 or type(core['owner']) is not str or not core['owner']
+     or type(core['uid']) is not int or core['uid']!=os.getuid()
+     or type(core['gid']) is not int or core['gid']!=os.getgid()
+     or any(type(core[x]) is not int or not 0<core[x]<=2**63-1 for x in ('memory','memory_swap','nano_cpus','pids_limit'))
+     or core['memory']!=core['memory_swap'] or core['devices']!=ROUTER_DEVICES):
+  raise BootstrapError('Pinned owner, Core image, GPU devices and bounded caps required')
+ names=(core['network'],ollama['docker_network'],core['container_name'],ollama['container_name'])
+ if (any(type(name) is not str or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}',name) for name in names)
+     or names[0]!=names[1] or names[0] in {'host','bridge','none'} or names[2]==names[3]):
+  raise BootstrapError('Distinct fixed containers and an explicit private network required')
+ existing=[_router_owner_path(x,stage) for x in (host['generation_lock'],ollama['state_dir'],ollama['weights'])]
+ if existing[0].name!='generation.lock':
+  raise BootstrapError('Explicit shared generation.lock required')
+ profile=value['gpu_model']
+ if type(profile) is not dict:raise BootstrapError('Explicit local GPU model profile required')
+ cfg={'state_dir':'/core-state','runtime_dir':'/core-runtime','lifecycle_runtime_dir':'/host-lifecycle',
+      'ollama_profiles':[profile],'default_model':profile.get('id'),'flash_enabled':False}
+ try:
+  provider_policy(ollama['ollama_provider'])
+  profiles,_,model=configured_selection(cfg)
+ except ServiceError as exc:raise BootstrapError('Valid local model and pinned provider policies required') from exc
+ if profiles[model]['options']['num_gpu']<=0:raise BootstrapError('Explicit positive GPU layer count required')
+ enabled=value.get('npu_enabled',True)
+ if type(enabled) is not bool:raise BootstrapError('NPU option must be a boolean')
+ npu=value.get('npu_host_dir')
+ mounts=[{'Source':str(stage/name),'Destination':target,'RW':rw} for name,(target,rw) in ROUTER_MOUNTS.items()]
+ npu_status='unavailable' if enabled else 'disabled'
+ if enabled and npu is not None:
+  path=_router_owner_path(npu,stage)
+  if any(path.is_relative_to(item) or item.is_relative_to(path) for item in existing):
+   raise BootstrapError('Dedicated private NPU directory required')
+  try:fd=protected_directory(path)
+  except FileNotFoundError:pass # An unavailable optional NPU must not block GPU setup.
+  else:
+   try:
+    info=os.fstat(fd)
+    if info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o700:
+     raise BootstrapError('Dedicated owner-only NPU directory required')
+   finally:os.close(fd)
+   mounts.append({'Source':str(path),'Destination':'/npu-agent','RW':False})
+   cfg['npu_socket']='/npu-agent/service.sock'
+   npu_status='configured_unverified'
+ try:
+  for mount in mounts:reject_core_socket_exposure(Path(mount['Source']))
+ except ServiceError as exc:raise BootstrapError('Valid private Core mount paths required') from exc
+ host['core']['mounts']=mounts
+ host.update(runtime_dir=str(stage/'host-runtime'),state_dir=str(stage/'host-state'))
+ plan={'mode':'gpu+cpu','npu_enabled':enabled,'npu_status':npu_status,'binding':'deferred',
+       'host_config':str(stage/'host.json'),'core_config':str(stage/'core.json'),
+       'router_socket':str(stage/'core-runtime/service.sock'),'model':model}
+ return host,cfg,plan
+
+
+def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None):
  if sys.version_info<(3,12):raise BootstrapError('LAF requires Python 3.12 or later.')
  prefix=safe_path(prefix,new=True);sdk=sdk_reference(sdk_python)
+ if router_setup is None and router_setup_sha256 is not None:
+  raise BootstrapError('Descriptor pin requires an explicit Router setup descriptor')
+ planned=_router_setup(prefix,router_setup,router_setup_sha256) if router_setup is not None else None
  sys.path.insert(0,str(RUNTIME/'private_codex/src'))
  from bundled_policy import load_snapshot
  selection={'schema_version':2,'source':'bundled_snapshot','bundle_root':'policy-snapshot',
@@ -238,6 +334,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False):
          'runtime':str(runtime),'project':str(project),'source_files':len(payload),'source_bytes':sum(map(len,payload.values())),
          'unconfigured_backends':list(BACKENDS),'services_started':False,'network_used':False,'execution_ready':False,
          'next_command':['python3','-B',str(prefix/'runtime/integration/laf_bootstrap.py'),'doctor','--prefix',str(prefix)]}
+ if planned is not None:result['router_setup']=planned[2]
  if dry_run:return result
  old_umask=os.umask(0o077);identity=None;parent_fd=None;owned_fd=None;tree=None
  try:
@@ -257,6 +354,20 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False):
   for path,value in ((project/'config/policy.json',policy),(runtime/'unconfigured-backends.json',{'schema':1,'unconfigured':list(BACKENDS)}),(prefix/'plugin.json',config)):
    write_file(tree,path.relative_to(prefix),(json.dumps(value,indent=2)+'\n').encode())
   write_file(tree,'launcher.py',launcher)
+  if planned is not None:
+   host,core,_=planned
+   for name in ('host-state','host-runtime','core-state','core-runtime','tmp'):
+    make_directory(tree,Path('router')/name)
+   for name,value in (('host.json',host),('core.json',core)):
+    write_file(tree,Path('router')/name,(json.dumps(value,indent=2)+'\n').encode())
+   # Metadata-only: neither method inspects a container or calls Docker.
+   from laf_service.core import ServiceError
+   from laf_service.core_server import load_config
+   from laf_service.host_supervisor import OwnedCoreStop
+   try:
+    if load_config(prefix/'router/core.json')!=core:raise BootstrapError('Prepared Core config mismatch')
+    OwnedCoreStop(host['core'])
+   except ServiceError as exc:raise BootstrapError('Invalid staged Router configuration') from exc
   for name in ('LICENSE','NOTICE'):
    source=PACKAGE/name
    if source.is_file():write_file(tree,name,read_source(source))
@@ -425,10 +536,15 @@ def configure_router(prefix,*,socket_path,models,dry_run=False):
  return _binding_change(prefix,'router','router',binding,dry_run=dry_run)
 
 def read_operator_document(path,expected_sha256):
- # Added 2026-11-15: non-secret policy snapshot, never runtime/auth import.
- from backend_state import file_identity
+ # Existing policy/binding callers still require a trusted pin.
  if type(expected_sha256) is not str or not re.fullmatch('[a-f0-9]{64}',expected_sha256):
   raise BootstrapError('Expected policy source SHA256 required')
+ return _read_private_operator_document(path,expected_sha256)
+
+
+def _read_private_operator_document(path,expected_sha256=None):
+ # Non-secret local document, never runtime/auth import.
+ from backend_state import file_identity
  path=Path(path)
  if not path.is_absolute() or '..' in path.parts or not path.name or str(path.resolve())!=str(path):
   raise BootstrapError('Canonical absolute policy source required')
@@ -460,7 +576,7 @@ def read_operator_document(path,expected_sha256):
   same_directory(path.parent,parent)
   if (not valid(after) or not valid(current) or file_identity(opened)!=file_identity(after)
       or file_identity(after)!=file_identity(current) or len(raw)!=after.st_size
-      or hashlib.sha256(raw).hexdigest()!=expected_sha256):
+      or (expected_sha256 is not None and hashlib.sha256(raw).hexdigest()!=expected_sha256)):
    raise BootstrapError('Operator policy source changed or hash mismatched')
   same_directory(path.parent,parent)
   return raw,{'path':str(path),'sha256':expected_sha256,'identity':file_identity(after),
@@ -727,6 +843,8 @@ def main(argv=None):
  parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-codex','configure-resource-policy','snapshot-codex','daemon-command'))
  parser.add_argument('--prefix',type=Path,required=True);parser.add_argument('--sdk-python',type=Path)
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
+ parser.add_argument('--router-setup',type=Path,help='Owner descriptor for a new normal GPU+CPU Router plan; never starts')
+ parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
  parser.add_argument('--code-mode-host-source',type=Path);parser.add_argument('--code-mode-host',type=Path);parser.add_argument('--code-mode-host-sha256')
  parser.add_argument('--sha256');parser.add_argument('--workspace',type=Path);parser.add_argument('--source',type=Path)
@@ -734,13 +852,14 @@ def main(argv=None):
  parser.add_argument('--policy-sha256',help='Expected SHA256 of the policy source raw bytes')
  try:
   args=parser.parse_args(argv)
-  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256') if getattr(args,name) is not None}
-  allowed={'prepare':{'sdk_python'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
+  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256') if getattr(args,name) is not None}
+  allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
            'configure-codex':{'native','sha256','workspace','model','policy_file','policy_sha256','code_mode_host','code_mode_host_sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256','code_mode_host_source','code_mode_host_sha256'},'daemon-command':set()}
   if selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run:raise BootstrapError('Options do not match the explicit action')
   required={'configure-router':{'socket','model'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
   if required.get(args.action,set())-selected:raise BootstrapError('Explicit operator inputs are missing')
-  if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run)
+  if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run,
+                  router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256)
   elif args.action=='doctor':result=doctor(args.prefix)
   elif args.action=='admission':result=admission(args.prefix)
   elif args.action=='activate-config':result=activate_config(args.prefix,config=args.config,dry_run=args.dry_run)

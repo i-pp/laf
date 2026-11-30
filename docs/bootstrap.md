@@ -66,6 +66,52 @@ an unconfigured SDK, and activation is refused. No missing interpreter or backen
 is silently substituted. Prepare a fresh prefix with the intended interpreter;
 there is no in-place update command in this version.
 
+## Stage a new normal GPU+CPU Router
+
+An owner setting up a new split Router can pass an explicit, reviewed descriptor
+to the same `prepare` command. This prepares configuration only, not a working
+Router or a clean-host installer. A plain `prepare`, existing bindings and the
+[explicit CPU-only path](laf-configured-models.md#explicit-cpu-only-router) are
+unchanged. This setup route does not configure a CPU-only or cloud fallback.
+A successful setup does not verify GPU execution.
+
+The owner-only mode-0600 JSON descriptor contains:
+- `host_policy`: the existing [normal HostSupervisor policy](laf-host-supervisor.md#host-configuration-contract)
+  with `lease_seconds`, `generation_lock`, `ollama` and `core`. Omit derived
+  `state_dir` and `runtime_dir` at the policy root and `mounts` inside `core`.
+  The owner supplies the fixed private network, separate container names, exact
+  image/owner/UID/GID/device/cap policy, and reviewed local Ollama paths and
+  pinned `ollama_provider`. Do not reuse the docs' illustrative zero caps.
+- `gpu_model`: one exact local [normal Core Ollama profile](laf-configured-models.md#explicit-core-configuration)
+  with its observed immutable manifest and positive `num_gpu`. This becomes
+  the only staged raw model ID; no model is automatically selected.
+- Optional `npu_host_dir`: a canonical, dedicated owner-only mode-0700 NPU
+  service directory. Core mounts the **entire directory** read-only at
+  `/npu-agent` and expects `service.sock` there as `/npu-agent/service.sock`.
+  Do not use a general runtime directory, a directory holding secrets, or a
+  public endpoint. NPU defaults to ON; `"npu_enabled": false` skips the directory
+  check, mount and socket path. When enabled, omitting the directory or giving
+  a canonical path that does not exist reports NPU unavailable without blocking
+  GPU+CPU setup. An explicitly supplied malformed or unprotected path is an
+  error. A configured path does not prove NPU readiness.
+
+```sh
+python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" \
+  --router-setup "$OWNER_DESCRIPTOR" --dry-run
+```
+
+Supply `--router-setup-sha256 "$REVIEWED_SHA256"` only if you want to pin the
+exact descriptor bytes across separate calls.
+
+After review, omit `--dry-run` for the exact same new prefix. The operation
+stages private `router/host.json`, `router/core.json` and their new runtime/state
+directories alongside the normal bootstrap files. It never changes existing Router
+settings, starts a service,
+checks hardware, loads models or binds the frontend. The owner must separately
+qualify the exact image, fixed private mounts, devices and prerequisites before
+using the prepared configuration. After accepting the running Router, use the
+existing socket and raw model shown by preparation with `configure-router`.
+
 ## Bind existing backends before starting a frontend
 
 Configuration is an explicit local operation, not discovery or provisioning.
