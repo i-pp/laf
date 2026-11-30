@@ -95,6 +95,13 @@ def docker(*args, timeout=10):
     return result.stdout.strip()
 
 
+def reject_core_socket_exposure(source):
+    sockets = [Path('/var/run/docker.sock'), Path('/run/docker.sock'),
+               Path(f'/run/user/{os.getuid()}/docker.sock'), Path.home() / '.docker/run/docker.sock']
+    if any(source == sock or source in sock.parents for sock in sockets):
+        raise ServiceError('Docker socket exposure rejected')
+
+
 class OwnedCoreStop:
     """Only inspect and stop one preconfigured container, never create/start."""
     def __init__(self, policy, *, cli=docker):
@@ -124,16 +131,13 @@ class OwnedCoreStop:
         if type(policy['mounts']) is not list or type(policy['devices']) is not list:
             raise ServiceError('exact mounts and devices required')
         self.mounts = []
-        sockets = [Path('/var/run/docker.sock'), Path('/run/docker.sock'),
-                   Path(f'/run/user/{os.getuid()}/docker.sock'), Path.home() / '.docker/run/docker.sock']
         for mount in policy['mounts']:
             if set(mount) != {'Source', 'Destination', 'RW'} or type(mount['RW']) is not bool:
                 raise ServiceError('invalid fixed mount')
             source = checked_path(mount['Source'])
             if not source.exists() or stat.S_ISSOCK(source.stat().st_mode):
                 raise ServiceError('existing non-socket mount required')
-            if any(source == sock or source in sock.parents for sock in sockets):
-                raise ServiceError('Docker socket exposure rejected')
+            reject_core_socket_exposure(source)
             dest = Path(mount['Destination'])
             if not dest.is_absolute() or '..' in dest.parts:
                 raise ServiceError('invalid mount destination')

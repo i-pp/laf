@@ -347,4 +347,147 @@ class BootstrapTests(unittest.TestCase):
   with patch('sys.stderr',out):self.assertNotEqual(bootstrap.main([]),0)
   self.assertFalse(self.prefix.exists())
 
+class RouterSetupTests(unittest.TestCase):
+ def setUp(self):
+  directory=self.enterContext(tempfile.TemporaryDirectory(dir=Path.home()))
+  self.root=Path(directory);self.prefix=self.root/'prefix'
+  self.descriptor=self.root/'descriptor.json'
+  for name in ('models','provider','locks','npu'):(self.root/name).mkdir(mode=0o700)
+  self.owner={'host_policy':{'lease_seconds':5,'generation_lock':str(self.root/'locks/generation.lock'),
+   'ollama':{'state_dir':str(self.root/'provider'),'weights':str(self.root/'models'),
+    'container_name':'fixture-provider','docker_network':'fixture-private',
+    'ollama_provider':{'image':'sha256:'+'cd'*32,'version':'0.40.15',
+     'memory_bytes':16*2**30,'cpus':2,'pids_limit':256}},
+   'core':{'container_name':'fixture-core','image':'sha256:'+'ab'*32,
+    'owner':'synthetic-owner','uid':os.getuid(),'gid':os.getgid(),'network':'fixture-private',
+    'memory':8*2**30,'memory_swap':8*2**30,'nano_cpus':2*10**9,'pids_limit':256,
+    'devices':[{'PathOnHost':n,'PathInContainer':n,'CgroupPermissions':'rwm'}
+               for n in ('/dev/kfd','/dev/dri/renderD128')]}},
+   'gpu_model':{'id':'owner-reference','reference':'laf-coder-next:latest','digest':'sha256:'+'ab'*32,
+    'options':{'num_ctx':8192,'num_thread':2,'num_batch':32,'num_gpu':48,'temperature':0,'seed':42}},
+   'npu_host_dir':str(self.root/'npu')}
+  self.original=self.descriptor_bytes()
+  # Simulate the host owner ancestry ONLY for these synthetic temp descendants.
+  # This runner may map / and /home to a synthetic uid. Actual product guards,
+  # the descriptor reader, NewTree, staged config validators and all fds remain.
+  def directory(path):
+   path=Path(path)
+   if not path.is_relative_to(self.root):raise AssertionError('nonfixture storage')
+   for item in (path,*path.parents):
+    if not item.is_relative_to(self.root):break
+    info=item.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid()
+        or stat.S_IMODE(info.st_mode)!=0o700):raise bootstrap.BootstrapError('fixture ancestry refused')
+   return os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+  def safe(path,*,new=False):
+   path=Path(path)
+   if path!=self.prefix:raise AssertionError('nonfixture target')
+   if new and os.path.lexists(path):raise bootstrap.BootstrapError('prefix exists')
+   fd=directory(path.parent if new else path);os.close(fd)
+   return path
+  for target,value in (('safe_path',safe),('protected_directory',directory)):
+   self.enterContext(patch.object(bootstrap,target,value))
+  for name in ('subprocess.Popen','socket.socket.bind','socket.socket.connect','threading.Thread.start'):
+   self.enterContext(patch(name,side_effect=AssertionError('offline fixture; no service or network')))
+ def descriptor_bytes(self):
+  raw=json.dumps(self.owner).encode()
+  self.descriptor.write_bytes(raw);self.descriptor.chmod(0o600)
+  return raw
+ def invoke(self,*args,digest=None,action='prepare',include_sha=False,descriptor=True):
+  from contextlib import redirect_stderr,redirect_stdout
+  flags=['--router-setup',str(self.descriptor)] if descriptor else []
+  if include_sha:
+   flags+=['--router-setup-sha256',digest or hashlib.sha256(self.descriptor.read_bytes()).hexdigest()]
+  out=io.StringIO();err=io.StringIO()
+  with redirect_stdout(out),redirect_stderr(err):
+   code=bootstrap.main([action,'--prefix',str(self.prefix),*flags,*args])
+  self.stderr=err.getvalue()
+  return code,json.loads(out.getvalue()) if code==0 else {}
+ def test_router_default_prepare_binds_only_config_in_own_stage(self):
+  code,result=self.invoke('--dry-run',include_sha=True)
+  self.assertEqual(code,0);self.assertFalse(self.prefix.exists())
+  self.assertEqual(result['router_setup']['npu_status'],'configured_unverified')
+  self.assertTrue(result['router_setup']['npu_enabled'])
+  self.assertEqual(result['router_setup']['binding'],'deferred')
+  code,unpinned=self.invoke('--dry-run')
+  self.assertEqual(code,0);self.assertEqual(result,unpinned);self.assertFalse(self.prefix.exists())
+  code,result=self.invoke()
+  self.assertEqual(code,0);self.assertFalse(result['services_started'])
+  self.assertFalse(result['network_used']);self.assertFalse(result['execution_ready'])
+  p=result['router_setup'];self.assertEqual(p['mode'],'gpu+cpu')
+  self.assertEqual(p['model'],'owner-reference')
+  h,c=[Path(p[k]) for k in ('host_config','core_config')]
+  for path in (h,c):self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+  host,core=json.loads(h.read_text()),json.loads(c.read_text())
+  self.assertEqual(core['npu_socket'],'/npu-agent/service.sock')
+  self.assertEqual(core['ollama_profiles'],[self.owner['gpu_model']])
+  self.assertEqual(host['generation_lock'],self.owner['host_policy']['generation_lock'])
+  self.assertIn({'Source':str(self.root/'npu'),'Destination':'/npu-agent','RW':False},host['core']['mounts'])
+  self.assertEqual(self.descriptor.read_bytes(),self.original)
+  self.assertFalse(Path(p['router_socket']).exists())
+  backend=json.loads((self.prefix/'runtime/private_codex/.runtime/main/unconfigured-backends.json').read_text())
+  self.assertIn('router',backend['unconfigured'])
+  self.assertIsNone(json.loads((self.prefix/'plugin.json').read_text())['router_socket'])
+ def test_router_off_does_not_open_npu_and_omits_endpoint(self):
+  self.owner.update(npu_enabled=False,npu_host_dir='/not/verified')
+  self.descriptor_bytes()
+  code,result=self.invoke()
+  self.assertEqual(code,0)
+  p=result['router_setup'];self.assertFalse(p['npu_enabled']);self.assertEqual(p['npu_status'],'disabled')
+  h,c=[json.loads(Path(p[k]).read_text()) for k in ('host_config','core_config')]
+  self.assertNotIn('npu_socket',c)
+  self.assertFalse(any(m['Destination']=='/npu-agent' for m in h['core']['mounts']))
+ def test_router_missing_optional_npu_does_not_switch_gpu_mode(self):
+  self.owner['npu_host_dir']=str(self.root/'absent-npu')
+  self.descriptor_bytes()
+  code,result=self.invoke()
+  self.assertEqual(code,0)
+  p=result['router_setup'];self.assertTrue(p['npu_enabled']);self.assertEqual(p['npu_status'],'unavailable')
+  self.assertEqual(p['mode'],'gpu+cpu')
+  self.assertNotIn('npu_socket',json.loads(Path(p['core_config']).read_text()))
+ def test_router_bad_inputs_leave_no_prefix(self):
+  for expected in (self.invoke('--dry-run',descriptor=False,include_sha=True),
+                   self.invoke('--dry-run',digest='0'*64,include_sha=True),
+                   self.invoke('--dry-run',action='doctor')):
+   self.assertNotEqual(expected[0],0);self.assertFalse(self.prefix.exists())
+  self.descriptor.chmod(0o644)
+  code,_=self.invoke('--dry-run')
+  self.assertEqual(code,1);self.assertFalse(self.prefix.exists())
+  self.owner['gpu_model']['options']['num_gpu']=0;self.descriptor_bytes()
+  code,result=self.invoke();self.assertNotEqual(code,0);self.assertFalse(result)
+  self.assertFalse(self.prefix.exists())
+ def assert_cli_rejected_without_prefix(self,*args):
+  code,result=self.invoke(*args,include_sha=True)
+  self.assertEqual(code,1);self.assertFalse(result)
+  self.assertIn('LAF bootstrap unavailable.',self.stderr)
+  self.assertNotIn('Traceback',self.stderr)
+  self.assertFalse(self.prefix.exists())
+ def test_reserved_npu_mount_is_rejected_in_dry_run_and_apply(self):
+  reserved=self.root/'.docker'
+  reserved.mkdir(mode=0o700)
+  self.owner['npu_host_dir']=str(reserved)
+  self.descriptor_bytes()
+  with patch.object(Path,'home',return_value=self.root):
+   self.assert_cli_rejected_without_prefix('--dry-run')
+   self.assert_cli_rejected_without_prefix()
+ def test_staged_service_validation_errors_follow_normal_cli_cleanup(self):
+  bootstrap._operator_imports()
+  with patch.object(sys,'path',[str(bootstrap.RUNTIME/'public_laf/inference'),*sys.path]):
+   from laf_service.core import ServiceError
+   for validator in ('core_server.load_config','host_supervisor.OwnedCoreStop'):
+    with self.subTest(validator=validator),patch('laf_service.'+validator,side_effect=ServiceError('fixture invalid')):
+     self.assert_cli_rejected_without_prefix()
+ def test_router_prepare_cannot_touch_existing_bindings(self):
+  self.prefix.mkdir(mode=0o700);retained=self.prefix/'binding'
+  retained.write_bytes(b'retained existing fixture')
+  before=tree_snapshot(self.prefix)
+  code,_=self.invoke()
+  self.assertNotEqual(code,0);self.assertEqual(tree_snapshot(self.prefix),before)
+ def test_legacy_prepare_remains_deny_all_and_has_no_router_setup(self):
+  code,result=self.invoke(include_sha=False,descriptor=False)
+  self.assertEqual(code,0);self.assertNotIn('router_setup',result)
+  self.assertFalse((self.prefix/'router').exists())
+  backend=json.loads((self.prefix/'runtime/private_codex/.runtime/main/unconfigured-backends.json').read_text())
+  self.assertEqual(backend,{'schema':1,'unconfigured':list(bootstrap.BACKENDS)})
+
 if __name__=='__main__':unittest.main(verbosity=2)
