@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 
 from mcp_adapter import (PROTOCOL, REQUEST_PROTOCOL, VERSION_META,
                          CAPABILITIES_META, SERVER_INFO)
-from local_principal import current_local_principal, principal_identity
+from local_principal import OAuthPrincipal, current_local_principal, principal_identity
+from oauth_auth import CODEX_SCOPE, EVENTS_SCOPE, INFERENCE_SCOPE, READ_SCOPE
 from total_deadline import run_with_total_deadline
 
 
@@ -34,6 +35,25 @@ LOCAL_HOSTS = frozenset({'127.0.0.1', 'localhost'})
 BOUNDED_ROUTER_TOOLS = frozenset({
     'laf_router_models', 'laf_router_status', 'laf_router_submit_job',
     'laf_router_get_job', 'laf_router_cancel_job'})
+
+# Exact remote methods and tools only. Scheduler/global, mailbox, experiments
+# and tick are excluded: an operation grant does not confer ownership.
+OAUTH_METHOD_SCOPES = {
+    'server/discover': READ_SCOPE, 'tools/list': READ_SCOPE, 'ping': READ_SCOPE,
+    'events/list': EVENTS_SCOPE, 'events/subscribe': EVENTS_SCOPE,
+    'events/unsubscribe': EVENTS_SCOPE,
+}
+OAUTH_TOOL_SCOPES = {
+    'laf_router_models': READ_SCOPE, 'laf_router_status': READ_SCOPE,
+    'laf_router_submit_job': INFERENCE_SCOPE, 'laf_router_get_job': INFERENCE_SCOPE,
+    'laf_router_cancel_job': INFERENCE_SCOPE,
+    'codex_capabilities': CODEX_SCOPE, 'codex_models_list': CODEX_SCOPE,
+    'codex_thread_start': CODEX_SCOPE, 'codex_task_submit': CODEX_SCOPE,
+    'codex_chat_store': CODEX_SCOPE, 'codex_chat_queue': CODEX_SCOPE,
+    'codex_chat_steer': CODEX_SCOPE, 'codex_threads_list': CODEX_SCOPE,
+    'codex_task_get': CODEX_SCOPE, 'codex_events': CODEX_SCOPE,
+    'codex_task_cancel': CODEX_SCOPE, 'codex_thread_archive': CODEX_SCOPE,
+}
 
 
 def _header_map(headers):
@@ -258,7 +278,7 @@ class McpHttpEndpoint:
             except Exception:
                 return self._reply(401, headers={
                     'WWW-Authenticate': f'Bearer resource_metadata="{self.oauth_metadata_uri}"'})
-            if principal_identity(principal) is None:
+            if not isinstance(principal, OAuthPrincipal):
                 return self._reply(401, headers={
                     'WWW-Authenticate': f'Bearer resource_metadata="{self.oauth_metadata_uri}"'})
         elif self.local_single_user:
@@ -409,6 +429,20 @@ class McpHttpEndpoint:
             if protocol_header is None or not isinstance(metadata.get(CAPABILITIES_META), dict):
                 return self._reply(400, self._error(identifier, -32602,
                                                     'Missing client capabilities'))
+        if self.oauth_verifier is not None:
+            scope = (OAUTH_TOOL_SCOPES.get(expected_name) if request_method == 'tools/call'
+                     else OAUTH_METHOD_SCOPES.get(request_method))
+            if scope is None:
+                return self._reply(403, self._error(identifier, -32003,
+                                                    'Operation not authorized for remote HTTP'))
+            if scope not in principal.scopes:
+                # Each request uses the verified token, never a session's old
+                # scopes. Echo only fixed supported scopes, not token claims.
+                baseline = getattr(self.oauth_verifier, 'required_scopes', ())
+                challenge = ' '.join(sorted({scope, *baseline}))
+                return self._reply(403, self._error(identifier, -32003, 'Insufficient OAuth scope'),
+                    headers={'WWW-Authenticate': 'Bearer error="insufficient_scope", '
+                        f'scope="{challenge}", resource_metadata="{self.oauth_metadata_uri}"'})
         try:
             if request_method == 'tools/call' and expected_name in self._independent_tools:
                 # All unchanged auth/header/session checks above have completed.
