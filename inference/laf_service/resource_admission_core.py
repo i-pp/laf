@@ -313,7 +313,10 @@ def provider_restriction(code=None,data=None):
     if type(code) is int and code==429:return True
     if not isinstance(data,dict):return False
     info=data.get('codexErrorInfo')
-    if isinstance(info,str):return info in ('rateLimitExceeded','usageLimitExceeded')
+    if isinstance(info,str):
+        return info in ('rateLimitExceeded','usageLimitExceeded',
+                        'apiKeySpendLimitExceeded','projectSpendLimitExceeded',
+                        'organizationSpendLimitExceeded')
     if isinstance(info,dict) and len(info)==1:
         key=next(iter(info));frame=info[key]
         return (key in ('httpConnectionFailed','responseStreamConnectionFailed','responseStreamDisconnected','responseTooManyFailedAttempts')
