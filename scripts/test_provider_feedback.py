@@ -328,6 +328,16 @@ class ProtocolFeedback(unittest.TestCase):
   self.assertTrue(wire.RpcError(-32000,'fixture',{'codexErrorInfo':'usageLimitExceeded'}).provider_restriction)
   self.assertFalse(wire.RpcError(-32000,'429 rateLimitExceeded').provider_restriction)
   self.assertFalse(admission.provider_restriction(data={'httpStatusCode':429}))
+  for code in ('apiKeySpendLimitExceeded','projectSpendLimitExceeded','organizationSpendLimitExceeded'):
+   with self.subTest(code=code),patch.object(provider_control,'record') as record:
+    value={'message':'synthetic','codexErrorInfo':code}
+    self.assertTrue(admission.provider_restriction(data=value))
+    self.assertTrue(wire.RpcError(-32000,'fixture',value).provider_restriction)
+    self.assertFalse(wire.RpcError(-32000,code).provider_restriction)
+    provider_control.turn_error({},'fixture-root','fixture-task','fixture-token',value)
+    record.assert_called_once_with({},'fixture-root','fixture-task','fixture-token',None,
+                                   provider_control.observation('block'),kind='rejection')
+  self.assertFalse(admission.provider_restriction(data={'codexErrorInfo':'unrelatedSpendLimitExceeded'}))
  def test_rate_read_has_no_reserve_or_payment_capability(self):
   self.assertIn('account/rateLimits/read',wire.ALLOWED_METHODS)
   self.assertEqual(wire.METHOD_SCHEMAS['account/rateLimits/read'][0],'ClientRequest.json#/definitions/GetAccountRateLimitsParams')
