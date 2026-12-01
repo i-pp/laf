@@ -20,7 +20,12 @@ from local_principal import OAuthPrincipal
 MAX_TOKEN_BYTES = 16_384
 MAX_JWKS_BYTES = 65_536
 MAX_JWKS_KEYS = 16
-SCOPES = frozenset({'mcp:access', 'mcp:events'})
+READ_SCOPE = 'mcp:read'
+INFERENCE_SCOPE = 'mcp:infer'
+CODEX_SCOPE = 'mcp:codex'
+EVENTS_SCOPE = 'mcp:events'
+TRANSPORT_SCOPES = frozenset({'mcp:access', EVENTS_SCOPE})
+SCOPES = TRANSPORT_SCOPES | {READ_SCOPE, INFERENCE_SCOPE, CODEX_SCOPE}
 
 
 class OAuthError(ValueError):
@@ -118,7 +123,7 @@ class OAuthJWTVerifier:
                 or not 0 <= leeway_seconds <= 120 or not callable(clock)):
             raise ValueError('Invalid OAuth verifier configuration')
         if (not isinstance(required_scopes, (tuple, list, set, frozenset))
-                or not required_scopes or not set(required_scopes) <= SCOPES):
+                or not required_scopes or not set(required_scopes) <= TRANSPORT_SCOPES):
             raise ValueError('Invalid OAuth scopes')
         if not isinstance(jwks, dict) or set(jwks) != {'keys'}:
             raise ValueError('Invalid JWKS')
@@ -229,8 +234,7 @@ class OAuthJWTVerifier:
                       and all(isinstance(item, str) for item in raw_scopes) else set())
             if not self.required_scopes <= scopes:
                 raise OAuthError('UNAUTHORIZED')
-            return next(principal for principal in self.principals
-                        if principal.subject == claims['sub'])
+            return OAuthPrincipal(self.issuer, claims['sub'], frozenset(scopes & SCOPES))
         except OAuthError:
             raise OAuthError('UNAUTHORIZED') from None
         except Exception:
@@ -241,5 +245,5 @@ class OAuthJWTVerifier:
             raise ValueError('OAuth resource metadata requires HTTPS URLs')
         return {'resource': resource_url,
                 'authorization_servers': [authorization_server],
-                'scopes_supported': sorted(self.required_scopes),
+                'scopes_supported': sorted(SCOPES),
                 'bearer_methods_supported': ['header']}

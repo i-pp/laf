@@ -5,7 +5,7 @@ when the operator explicitly selects local single-user mode. It does not
 identify a remote caller forwarded through a Tunnel. OAuth principals are
 constructed only by the verified JWT resource server.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from urllib.parse import urlsplit
 
@@ -29,9 +29,13 @@ class OAuthPrincipal:
 
     issuer: str
     subject: str
+    # Ownership stays issuer/subject based; each HTTP request gets fresh grants.
+    scopes: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
     def __post_init__(self):
         if (not isinstance(self.issuer, str) or len(self.issuer) > 512
+                or not isinstance(self.scopes, frozenset)
+                or any(not isinstance(scope, str) for scope in self.scopes)
                 or not isinstance(self.subject, str) or not 1 <= len(self.subject) <= 255
                 or any(ord(char) < 0x21 or ord(char) > 0x7e for char in self.subject)):
             raise ValueError('Invalid OAuth principal')

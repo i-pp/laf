@@ -78,6 +78,37 @@ client path. Future HTTP OAuth metadata/discovery, client authorization and
 signed receiver delivery also require their own selected references and proof;
 public discovery alone establishes none of them.
 
+## Optional HTTPS resource: operation grants
+
+The existing private stdio/Tunnel route does not use this policy. The OAuth
+protected HTTP adapter validates each bearer token before checking the
+operation, then applies the same owner, resource, backend and replay checks.
+The default transport scope is `mcp:access`. On its own it permits session
+negotiation, not discovery or work. Configure the issuer to grant only the
+appropriate additional scopes:
+
+| Grant | HTTP operations |
+| --- | --- |
+| `mcp:read` | Version/capability and tool-list discovery, ping, Router status and model listing. A listed tool is not authorization to call it. |
+| `mcp:infer` | Submit, observe or cancel the selected owner's Router job. This does not select or install a model. |
+| `mcp:codex` | ACL-checked pipeline capabilities, provider models, owned threads/tasks and necessary pipeline operations. It does not permit the global pipeline tick. |
+| `mcp:events` | Existing authenticated MCP event methods, when enabled. It does not grant a Codex tool or change the callback policy. |
+
+Operation scopes are independent. Do not map `mcp:access` to broader scopes
+automatically: old transport-only tokens fail closed for tool calls. A valid
+token missing the current grant receives HTTP 403 and a Bearer scope challenge.
+A missing or invalid token receives HTTP 401. A session does not retain old
+operation grants after the token changes. Legacy global scheduler, mailbox,
+experiments, and unknown tools are not remote-authorized by this table. Their
+local/stdin variants are unchanged; stdio is not proof of a remote user.
+
+The issuer still controls client authorization and token issuance. The
+resource server binds ownership to its verified issuer and subject; these
+operation scopes alone do not prove a particular client registration, a
+deployed issuer, immediate revocation, or consent to any consequential action.
+Verify those properties separately with the actual authorized reference
+setup; no IdP registration or publication is implied by these source checks.
+
 ## Isolated installed runner
 
 Build a new source-only archive and use the supported

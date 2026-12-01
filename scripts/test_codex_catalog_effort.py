@@ -715,7 +715,8 @@ class OwnerScopedListingBoundaryTests(unittest.TestCase):
             if n: tasks.add(task['id'])
         adapter = self.owned_adapter(tasks, {owned_thread})
         endpoint = McpHttpEndpoint(adapter, expected_port=8765,
-            oauth_verifier=SimpleNamespace(verify=lambda header: oauth_principal()),
+            oauth_verifier=SimpleNamespace(verify=lambda header: OAuthPrincipal(
+                oauth_principal().issuer, oauth_principal().subject, frozenset({'mcp:codex'}))),
             oauth_metadata={}, oauth_metadata_uri='https://resource.example.invalid/.well-known/oauth-protected-resource')
         cursor, seen, offsets = None, set(), []
         integer_limit = sys.get_int_max_str_digits()
@@ -1649,6 +1650,126 @@ class OAuthPersistedBlockerTests(unittest.TestCase):
         with closing(sqlite3.connect(source)) as connection:
             self.assertEqual(connection.execute('SELECT length(CAST(body AS BLOB)) FROM ledger WHERE id=1').fetchone()[0], 2*1024**2+1)
         self.assertEqual(len(self.peer.calls), before)
+
+
+class OAuthOperationScopes(unittest.TestCase):
+    # Pure HTTP handler. The verifier stand-in supplies only synthetic claims.
+    def setUp(self):
+        from mcp_http_transport import McpHttpEndpoint
+        self.adapter = SimpleNamespace(handle=Mock(return_value={
+            'jsonrpc': '2.0', 'id': 1, 'result': {'status': 'UNKNOWN', 'automatic_retry': False}}))
+        self.tokens = {
+            'base': ('owner', ()),
+            'read': ('owner', ('mcp:read',)),
+            'infer': ('owner', ('mcp:infer',)),
+            'codex': ('owner', ('mcp:codex',)),
+            'events': ('owner', ('mcp:events',)),
+            'all': ('owner', ('mcp:read', 'mcp:infer', 'mcp:codex', 'mcp:events')),
+            'other': ('other', ('mcp:infer',))}
+        self.verifier = SimpleNamespace(verify=self.verify, required_scopes={'mcp:access'})
+        self.metadata_uri = 'https://resource.example.invalid/.well-known/oauth-protected-resource'
+        self.endpoint = McpHttpEndpoint(self.adapter, expected_port=8765,
+            oauth_verifier=self.verifier, oauth_metadata={}, oauth_metadata_uri=self.metadata_uri)
+
+    def verify(self, header):
+        subject, scopes = self.tokens[header.removeprefix('Bearer ')]
+        return OAuthPrincipal('https://issuer.example.invalid', subject,
+                              frozenset(('mcp:access', *scopes)))
+
+    def request(self, token, method, name=None, *, session=None, params=None, notify=False):
+        from mcp_adapter import PROTOCOL, REQUEST_PROTOCOL, VERSION_META, CAPABILITIES_META
+        version = PROTOCOL if session is not None or method == 'initialize' else REQUEST_PROTOCOL
+        params = {} if params is None else dict(params)
+        if version == REQUEST_PROTOCOL:
+            params['_meta'] = {VERSION_META: version, CAPABILITIES_META: {}}
+        if name is not None:
+            params['name'] = name
+        request = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        if not notify:
+            request['id'] = 1
+        body = json.dumps(request).encode('ascii')
+        headers = {'Host': 'localhost:8765', 'Content-Type': 'application/json',
+                   'Accept': 'application/json, text/event-stream', 'Content-Length': str(len(body)),
+                   'Mcp-Protocol-Version': version, 'Mcp-Method': method}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
+        if session is not None:
+            headers['Mcp-Session-Id'] = session
+        if name is not None:
+            headers['Mcp-Name'] = name
+        return self.endpoint.handle('POST', '/mcp', headers, body)
+
+    def test_each_grant_is_required_before_dispatch_and_does_not_imply_others(self):
+        for method, name, grant, wrong in [
+            ('server/discover', None, 'read', 'infer'),
+            ('tools/list', None, 'read', 'codex'),
+            ('tools/call', 'laf_router_status', 'read', 'infer'),
+            ('tools/call', 'laf_router_models', 'read', 'infer'),
+            ('tools/call', 'laf_router_submit_job', 'infer', 'read'),
+            ('tools/call', 'laf_router_get_job', 'infer', 'read'),
+            ('tools/call', 'laf_router_cancel_job', 'infer', 'read'),
+            ('tools/call', 'codex_task_submit', 'codex', 'infer'),
+            ('tools/call', 'codex_task_get', 'codex', 'read'),
+            ('events/list', None, 'events', 'codex'),
+            ('events/subscribe', 'fixture', 'events', 'codex'),
+            ('events/unsubscribe', 'fixture', 'events', 'codex')]:
+            with self.subTest(method=method, name=name):
+                self.adapter.handle.reset_mock()
+                status, headers, _ = self.request(wrong, method, name)
+                self.assertEqual(status, 403)
+                required = ' '.join(sorted(('mcp:access', 'mcp:' + grant)))
+                self.assertEqual(headers['WWW-Authenticate'],
+                    f'Bearer error="insufficient_scope", scope="{required}", '
+                    f'resource_metadata="{self.metadata_uri}"')
+                self.adapter.handle.assert_not_called()
+                self.assertEqual(self.request(grant, method, name)[0], 200)
+                self.adapter.handle.assert_called_once()
+
+    def test_transport_only_and_unknown_credentials_never_dispatch(self):
+        self.assertEqual(self.request(None, 'tools/list')[0], 401)
+        self.assertEqual(self.request('unrecognized', 'tools/list')[0], 401)
+        self.assertEqual(self.request('base', 'tools/list')[0], 403)
+        self.adapter.handle.assert_not_called()
+        with patch.object(self.verifier, 'verify', return_value='fake-principal'):
+            self.assertEqual(self.request('base', 'tools/list')[0], 401)
+        self.adapter.handle.assert_not_called()
+
+    def test_no_default_grant_for_unqualified_or_future_tools(self):
+        for name in ('orchestrator_status', 'orchestrator_get_task',
+                     'chat_mailbox_get_request', 'experiment_get',
+                     'codex_pipeline_tick', 'codex_future_operation', 'laf_router_future_operation'):
+            with self.subTest(name=name):
+                status, headers, _ = self.request('all', 'tools/call', name)
+                self.assertEqual(status, 403)
+                self.assertNotIn('WWW-Authenticate', headers)
+        self.adapter.handle.assert_not_called()
+
+    def test_session_ownership_and_fresh_token_grants_both_apply(self):
+        from mcp_adapter import PROTOCOL
+        status, headers, _ = self.request('all', 'initialize', params={
+            'protocolVersion': PROTOCOL, 'capabilities': {},
+            'clientInfo': {'name': 'fixture', 'version': '1'}})
+        self.assertEqual(status, 200)
+        session = headers['Mcp-Session-Id']
+        self.assertEqual(self.request('read', 'notifications/initialized',
+                                      session=session, notify=True)[0], 202)
+        self.assertEqual(self.request('read', 'tools/call', 'laf_router_submit_job',
+                                      session=session)[0], 403)
+        self.assertEqual(self.request('other', 'tools/call', 'laf_router_submit_job',
+                                      session=session)[0], 403)
+        self.adapter.handle.assert_not_called()
+        status, _, raw = self.request('infer', 'tools/call', 'laf_router_submit_job', session=session)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)['result'], {'status': 'UNKNOWN', 'automatic_retry': False})
+        self.adapter.handle.assert_called_once()
+
+    def test_explicit_local_http_does_not_require_oauth_scopes(self):
+        from local_principal import LocalPrincipal
+        from mcp_http_transport import McpHttpEndpoint
+        self.endpoint = McpHttpEndpoint(self.adapter, expected_port=8765, local_single_user=True)
+        self.assertEqual(self.request(None, 'tools/call', 'orchestrator_status')[0], 200)
+        self.adapter.handle.assert_called_once()
+        self.assertIsInstance(self.adapter.handle.call_args.kwargs['principal'], LocalPrincipal)
 
 
 if __name__ == '__main__':
