@@ -21,21 +21,10 @@ import unicodedata
 from collections.abc import Callable
 
 
+# Modified 2026-12-02: validate each permitted RPC, not a native version label.
+# The inspected schema version records the origin of the references below;
+# neither it nor the server's userAgent proves a capability or grants access.
 SCHEMA_VERSION = "codex-cli 0.165.0"
-# Installed service binary was also inspected with generate-json-schema only.
-# Across 26 relevant schemas, differences are confined to CodexErrorInfo
-# variants, which this boundary does not interpret or export.
-# Stable 0.167 and 0.171 app-server subsets were separately inspected.
-COMPATIBLE_SCHEMA_VERSIONS = ('0.165.0', '0.164.0-alpha.11.1', '0.167.0', '0.171.0')
-
-
-def schema_version_supported(user_agent):
-    if not isinstance(user_agent, str):
-        return False
-    # Match the leading product version, without admitting versions mentioned
-    # later in the OS or client description.
-    version = re.match(r'^(?:[A-Za-z0-9_.-]+[/ ])?([^\s]+)', user_agent)
-    return version is not None and version[1] in COMPATIBLE_SCHEMA_VERSIONS
 # SHA-256 of generated artifacts inspected locally, not a runtime dependency.
 SCHEMA_SHA256 = {
     "ClientRequest.json": "9b89e2459362d20cec67a429ef9430fe6b0e9fb8bd87d445d4c9a6acccd87450",
@@ -176,6 +165,12 @@ class RpcError(ProtocolError):
         from resource_admission import provider_restriction
         self.provider_restriction = provider_restriction(code,data)
 
+    @property
+    def capability_code(self):
+        # Only a correlated, validated -32601 result means that the requested
+        # method is unavailable. Never infer support from server message text.
+        return 'CODEX_CAPABILITY_UNSUPPORTED' if self.code == -32601 else None
+
 
 def _object(value, allowed, required=()):
     if type(value) is not dict or set(value) - set(allowed) or set(required) - set(value):
@@ -307,6 +302,10 @@ def validate_model_page(result):
 def _result(method, result):
     if type(result) is not dict:
         raise ProtocolError("result must be an object")
+    if method in {"thread/archive", "turn/interrupt"} and result != {}:
+        # These native responses are empty objects. An unfamiliar reply is
+        # not an archive/stop acknowledgement and must stay uncertain.
+        raise ProtocolError("unexpected acknowledgement shape")
     if method == "account/rateLimits/read":
         from resource_admission import provider_snapshot
         try:return provider_snapshot(result)
@@ -343,6 +342,8 @@ def _result(method, result):
         if (type(turn.get("id")) is not str or not turn["id"]
                 or type(turn.get("items")) is not list or type(turn.get("status")) is not str):
             raise ProtocolError("invalid turn shape")
+        if method == "turn/start" and turn["status"] not in {"inProgress", "completed", "failed", "interrupted"}:
+            raise ProtocolError("unknown native turn status")
     if method == "model/list":
         validate_model_page(result)
     if method in ("thread/start", "thread/resume"):

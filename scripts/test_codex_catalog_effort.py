@@ -22,6 +22,7 @@
 # Added 2026-11-13: selected canonical model-catalog/effort tests adapted to
 # LAF OAuth ownership, isolated temporary runtime anchors and no-effect fakes.
 # Project-authored canonical feature-only adaptation; see SOURCE_ORIGIN.md.
+# Modified 2026-12-02: test per-operation capability refusal and version-neutral initialization.
 
 """Provider catalog, immutable selection and full-wire regressions, entirely offline.
 
@@ -45,8 +46,8 @@ from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / 'runtime/private_codex/src'))
-from codex_app_protocol import (ProtocolClient, ProtocolError, ProtocolUnknown,
-    _FIELDS, METHOD_SCHEMAS, schema_version_supported)
+from codex_app_protocol import (ProtocolClient, ProtocolError, ProtocolUnknown, RpcError,
+    _FIELDS, METHOD_SCHEMAS)
 from codex_pipeline import Pipeline, PipelineError, build_pipeline, validate_arguments, digest
 from codex_host import HostGateway, DaemonPipelineProxy
 from concurrency import lease
@@ -201,7 +202,8 @@ class Peer:
         if method in self.failure:
             outcome = self.failure[method]
             if isinstance(outcome, Exception): raise outcome
-            return {'id': request['id'], 'error': {'code': -32000, 'message': 'private refusal'}}
+            code = outcome if type(outcome) is int else -32000
+            return {'id': request['id'], 'error': {'code': code, 'message': 'private refusal'}}
         if method == 'initialize': result = INITIALIZE
         elif method == 'account/read': result = {'requiresOpenaiAuth': True, 'account': {'type': self.account, 'email': 'never-export@example.invalid'}}
         elif method == 'model/list': result = {'data': copy.deepcopy(self.models), 'nextCursor': None}
@@ -279,7 +281,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result['structuredContent']['data']['catalog']['status'],'observed')
         self.assertEqual(self.peer.count('turn/start'),0)
 
-    def test_build_uses_shared_inspected_version_gate_for_0167_without_generation(self):
+    def test_build_uses_actual_authenticated_catalog_independent_of_native_version(self):
         path = self.root/'codex-pipeline-policy.json'
         path.write_text(json.dumps(self.policy));path.chmod(0o600)
         peer=self.peer
@@ -293,7 +295,7 @@ class PipelineTests(unittest.TestCase):
         bundle=type('Bundle',(),{'sha256':'a'*64})()
         with patch('common_policy.load_project_policy',return_value=bundle), \
                 patch('common_policy.developer_instructions',return_value='Fixed policy'), \
-                patch.dict(INITIALIZE,{'userAgent':'codex_work_desktop/0.167.0 (Linux)'}):
+                patch.dict(INITIALIZE,{'userAgent':'codex_work_desktop/0.173.0 (Linux)'}):
             pipeline=build_pipeline(self.root,self.project,transport_factory=lambda:transport)
         self.addCleanup(transport.close)
         self.assertEqual(pipeline.capabilities()['catalog']['status'],'observed')
@@ -861,12 +863,23 @@ class GatewayTests(unittest.TestCase):
         self.peer.threads[remote]['turns'][-1].update(status='completed', items=[])
 
     def test_metadata_session_closes_and_releases_runner_budget(self):
-        self.call('capabilities')
+        before = len(self.peer.calls)
+        with patch.dict(INITIALIZE, {'userAgent': 'codex/100.42.1 (synthetic newer host)'}):
+            self.gateway.connect()
+        self.assertEqual([method for method, _ in self.peer.calls[before:]], ['initialize', 'initialized'])
+        self.peer.failure['model/list'] = -32601
+        missing = self.call('capabilities')
+        self.assertEqual(missing['catalog']['code'], 'CODEX_CAPABILITY_UNSUPPORTED')
+        self.assertFalse(missing['models'][0]['selectable'])
+        self.assertEqual(self.peer.count('turn/start'), 0)
+        self.assertFalse(self.gateway.failed)
         self.assertTrue(self.transports[0].closed)
         self.assertFalse(self.gateway.held)
         self.assertEqual(self.transports[0].workspace, str(self.workspace))
         self.assertEqual(self.transports[0].client.timeout_s, 10)
         with lease(self.root / 'runner.lock', shared=True): pass
+        self.peer.failure.pop('model/list')
+        self.assertEqual(self.call('models_list')['models'][0]['model'], 'offline-model')
 
     def test_models_list_reserves_metadata_budget_closes_fake_and_rediscovers(self):
         self.busy = True
@@ -907,6 +920,18 @@ class EffortGatewayBoundaryTests(unittest.TestCase):
         turn=next(args for method,args in f.peer.calls if method=='turn/start')
         self.assertEqual(turn['effort'],'high')
 
+        f.peer.failure['turn/interrupt'] = -32601
+        cancelled = f.call('task_cancel', task_id=task['id'], request_key='stop-once')
+        self.assertEqual(cancelled, {'status': 'FAILED', 'automatic_retry': False,
+                                    'code': 'CODEX_CAPABILITY_UNSUPPORTED'})
+        duplicate = f.call('task_cancel', task_id=task['id'], request_key='stop-once')
+        self.assertTrue(duplicate['duplicate'])
+        self.assertEqual(f.peer.count('turn/interrupt'), 1)
+        held = f.call('task_get', task_id=task['id'])
+        self.assertEqual(held['state'], 'STOP_REQUESTED')
+        self.assertFalse(f.gateway.failed)
+        self.assertEqual(f.peer.count('turn/start'), 1)
+
     def test_new_effort_survives_proxy_and_daemon_routing(self):
         f=self.f
         arguments={'thread_id':'10000000-0000-4000-8000-000000000091',
@@ -928,14 +953,41 @@ class EffortGatewayBoundaryTests(unittest.TestCase):
 CONTRACT = json.loads((SOURCE / 'scripts/fixtures/codex-0.167-contract.json').read_text())
 
 class Codex0167ContractTests(unittest.TestCase):
-    def test_exact_version_admission_not_future_release(self):
-        self.assertTrue(schema_version_supported('codex_work_desktop/0.167.0 (Linux)'))
-        self.assertTrue(schema_version_supported('codex-cli 0.165.0'))
-        self.assertTrue(schema_version_supported('codex_work_desktop/0.171.0 (Linux)'))
-        for value in ('codex/0.167.0-dev', 'codex/0.167.1', 'codex/0.168.0', 'codex/10.167.0',
-                      'codex/0.171.0-alpha.1', 'codex/0.171.0+unknown',
-                      'codex/0.171.1 (Linux 0.171.0)', 'codex/0.172.0'):
-            self.assertFalse(schema_version_supported(value))
+    def test_native_version_is_metadata_and_only_correlated_method_rejection_is_unsupported(self):
+        for user_agent in ('codex-cli 0.165.0', 'codex/0.173.0', 'future native label'):
+            with self.subTest(user_agent=user_agent):
+                peer = ProtocolPeer()
+                client = ProtocolClient(peer)
+                peer.answer = lambda req: {'id': req['id'], 'result': {**INITIALIZE, 'userAgent': user_agent}}
+                self.assertEqual(client.initialize()['userAgent'], user_agent)
+                self.assertEqual([req['method'] for req, _ in peer.calls], ['initialize', 'initialized'])
+
+                for code in (-32601, -32602, -32000):
+                    peer.answer = lambda req: {'id': req['id'], 'error': {'code': code, 'message': 'method not found'}}
+                    with self.assertRaises(RpcError) as caught:
+                        client.model_catalog()
+                    self.assertEqual(caught.exception.capability_code,
+                                     'CODEX_CAPABILITY_UNSUPPORTED' if code == -32601 else None)
+                peer.answer = lambda req: {'id': 'not-the-request',
+                    'error': {'code': -32601, 'message': 'method not found'}}
+                with self.assertRaises(ProtocolUnknown):client.model_catalog()
+                self.assertNotIn('turn/start', [req['method'] for req, _ in peer.calls])
+
+        for method, params, valid, unfamiliar in (
+            ('thread/archive', {'threadId': 'thread-1'}, {}, {'archived': False}),
+            ('turn/interrupt', {'threadId': 'thread-1', 'turnId': 'turn-1'}, {}, {'stopped': False}),
+            ('turn/start', {'threadId': 'thread-1', 'input': [{'type': 'text', 'text': 'Fixture'}]},
+             {'turn': TURN}, {'turn': {**TURN, 'status': 'unfamiliar'}}),
+        ):
+            with self.subTest(method=method):
+                peer = ProtocolPeer()
+                client = ProtocolClient(peer)
+                client.initialize()
+                peer.answer = lambda req: {'id': req['id'], 'result': valid}
+                self.assertEqual(client.request(method, params), valid)
+                peer.answer = lambda req: {'id': req['id'], 'result': unfamiliar}
+                with self.assertRaises(ProtocolUnknown):client.request(method, params)
+                self.assertEqual(client.diagnostics()['failure_code'], 'INVALID_RESULT_SCHEMA')
 
     def test_exposed_parameter_fields_are_in_generated_stable_schema(self):
         for method, fields in _FIELDS.items():
@@ -1042,7 +1094,7 @@ class NotificationOutboxTests(unittest.TestCase):
         self.subscribe(event_name=EVENT_NAMES['task_blocked'][0])
         reasons = {
             'REASONING_EFFORT_NOT_SUPPORTED','LEGACY_REASONING_EFFORT_MISSING',
-            'IMMUTABLE_MODEL_SELECTION_CHANGED','MODEL_CATALOG_UNKNOWN',
+            'CODEX_CAPABILITY_UNSUPPORTED','IMMUTABLE_MODEL_SELECTION_CHANGED','MODEL_CATALOG_UNKNOWN',
             'MODEL_CATALOG_INVALID','MODEL_CATALOG_BOUND','RESUME_REASONING_EFFORT_MISMATCH'}
         events = [self.event('task_blocked',seq=n,reason_code=code,
             prompt='private prompt',provider_description='private provider text')
@@ -1237,7 +1289,7 @@ class LafPortRegressionTests(unittest.TestCase):
             request_principal=oauth_principal()), {'ok':True})
         shared.call_tool.assert_called_once_with('orchestrator_status', {}, 3)
 
-    def test_build_rejects_uninspected_version_and_reaps_fake_before_discovery(self):
+    def test_build_rejects_invalid_handshake_and_reaps_fake_before_discovery(self):
         path = self.root / 'codex-pipeline-policy.json'
         path.write_text(json.dumps(self.policy)); path.chmod(0o600)
         transport = SimpleNamespace(start=Mock(), close=Mock(), bind_client=Mock())
@@ -1250,8 +1302,8 @@ class LafPortRegressionTests(unittest.TestCase):
         before = self.peer.count('model/list')
         with patch('common_policy.load_project_policy', return_value=SimpleNamespace(sha256='a'*64)), \
                 patch('common_policy.developer_instructions', return_value='Fixed policy'), \
-                patch.dict(INITIALIZE, {'userAgent':'codex/0.167.1'}):
-            with self.assertRaisesRegex(PipelineError, 'UNVERIFIED_CODEX_VERSION'):
+                patch.dict(INITIALIZE, {'userAgent': 'codex/0.173.0', 'platformOs': False}):
+            with self.assertRaises(ProtocolUnknown):
                 build_pipeline(self.root, self.project, transport_factory=Transport)
         transport.close.assert_called_once_with()
         self.assertEqual(self.peer.count('model/list'), before)

@@ -17,6 +17,7 @@ import time
 import uuid
 
 from private_state import _private, _json
+# Modified 2026-12-02: report unavailable native operations without claiming readiness.
 from codex_app_protocol import (ProtocolUnknown, RpcError,
     validate_model_page, valid_reasoning_effort)
 
@@ -301,10 +302,12 @@ class Pipeline:
             result = effect(op['context'])
         except Exception as error:
             status = 'FAILED' if isinstance(error, RpcError) else 'UNKNOWN'
+            capability = error.capability_code if isinstance(error, RpcError) else None
             def failed(s):
                 stored = s['ops'][key]
                 stored['status'] = status
                 stored['result'] = {'status': status, 'automatic_retry': False}
+                if capability is not None: stored['result']['code'] = capability
                 context = stored['context']
                 event_facts = {'operation': kind}
                 if 'task_id' in context:
@@ -312,6 +315,7 @@ class Pipeline:
                     # A refused interrupt/steer does not imply the turn stopped.
                     if kind == 'dispatch':
                         task['state'] = status
+                        if capability is not None: task['reason_code'] = capability
                         if status == 'FAILED' and 'reasoning_effort_evidence' in task:
                             task['reasoning_effort_evidence']['turn_transport'] = 'rejected'
                         if status == 'FAILED':
@@ -360,8 +364,8 @@ class Pipeline:
                 cursors.add(cursor)
             if cursor is not None: raise PipelineError('MODEL_CATALOG_BOUND')
             return data
-        except RpcError:
-            raise PipelineError('CATALOG_REJECTED') from None
+        except RpcError as error:
+            raise PipelineError(error.capability_code or 'CATALOG_REJECTED') from None
         except PipelineError:
             raise
         except Exception:
@@ -776,9 +780,9 @@ class Pipeline:
                     'developerInstructions': self.instructions, 'approvalPolicy': 'on-request',
                     'approvalsReviewer': 'user', 'sandbox': 'read-only',
                     'config': {'model_reasoning_effort': task['reasoning_effort']}})
-            except RpcError:
-                if self.policy['schema'] == 1: raise
-                return self._blocked_before_turn(ident, 'RESUME_REJECTED')
+            except RpcError as error:
+                if self.policy['schema'] == 1 and error.capability_code is None: raise
+                return self._blocked_before_turn(ident, error.capability_code or 'RESUME_REJECTED')
             if (result.get('thread', {}).get('id') != thread['remote_id'] or result.get('model') != task['model']
                     or result.get('modelProvider') != 'openai'
                     or result.get('cwd') != self.policy['workspaces'][thread['workspace']]
@@ -911,12 +915,14 @@ class Pipeline:
                 result=self._mutate(lambda s:self._view(self._task(s,task_id)))
                 if not ready:result.update(reconciliation='UNKNOWN',automatic_retry=False)
             return result
-        except (ProtocolUnknown, RpcError):
+        except (ProtocolUnknown, RpcError) as error:
             # Modified 2026-11-15: notifications can advance the task while the
             # read is in flight. Keep that state without treating a failed read
             # as verified history or permission to replay the turn.
+            capability = error.capability_code if isinstance(error, RpcError) else None
             return self._mutate(lambda s: {**self._view(self._task(s, task_id)),
-                'reconciliation': 'UNKNOWN', 'automatic_retry': False})
+                'reconciliation': 'UNKNOWN', 'automatic_retry': False,
+                **({'reconciliation_code': capability} if capability else {})})
 
     def steer(self, thread_id, prompt, request_key):
         def prepare(s):
@@ -1059,7 +1065,7 @@ class Pipeline:
 def build_pipeline(runtime, project, *, transport_factory=None):
     """Explicit operator activation only. No caller-supplied command or provider."""
     from common_policy import load_project_policy, developer_instructions
-    from codex_app_protocol import ProtocolClient, StdioTransport, schema_version_supported
+    from codex_app_protocol import ProtocolClient, StdioTransport
     from backend_state import load_state
     state, _ = load_state(runtime)
     if state is not None and state['schema'] == 2:
@@ -1074,9 +1080,7 @@ def build_pipeline(runtime, project, *, transport_factory=None):
     transport.bind_client(client)
     try:
         transport.start()
-        initialized = client.initialize()
-        if not schema_version_supported(initialized['userAgent']):
-            raise PipelineError('UNVERIFIED_CODEX_VERSION')
+        client.initialize()
         pipeline._catalog()  # Verify existing ChatGPT auth; no login/key mutation.
     except BaseException:
         transport.close()

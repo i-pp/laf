@@ -24,6 +24,15 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 # Source changes
 
+## Unreleased: validate native Codex operations instead of version names (2026-12-02)
+
+Keep the existing native executable, owner, account, workspace, approval and
+resource guards. Check actual bounded RPC requests and correlated results
+instead of a server-reported version allowlist. An unsupported method refuses
+the affected operation without inferring readiness, retrying or changing
+cancellation and reconciliation behavior. No new probes, SDK resolver changes
+or compatibility guarantee across Codex releases.
+
 ## Unreleased: ordinary provider-feedback execution (2026-11-15)
 
 Support bounded ordinary Runner metadata recovery and provider waiting without

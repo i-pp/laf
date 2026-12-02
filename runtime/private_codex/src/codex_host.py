@@ -19,7 +19,8 @@ from private_state import _private, _json
 from common_policy import load_project_policy, developer_instructions
 from concurrency import lease
 from control_socket import request
-from codex_app_protocol import ProtocolClient, ProtocolUnknown, RpcError, StdioTransport, schema_version_supported
+# Modified 2026-12-02: native discovery validates observed operations, not versions.
+from codex_app_protocol import ProtocolClient, ProtocolUnknown, RpcError, StdioTransport
 from codex_pipeline import Pipeline, PipelineError, HELD, TERMINAL, TOOLS, validate_policy, validate_arguments
 from isolation_guard import environment
 from transport import proc_identity
@@ -500,8 +501,7 @@ class HostGateway:
             client=ProtocolClient(self.transport,timeout_s=10)
             self.transport.bind_client(client);self.transport.start()
             stage='initialize'
-            initialized=client.initialize()
-            if not schema_version_supported(initialized['userAgent']):raise PipelineError('UNVERIFIED_SERVER_VERSION')
+            client.initialize()  # Negotiates transport; not permission or capability proof.
             calls=[('account/read',{'refreshToken':False}),('model/list',{'includeHidden':False,'limit':100}),
                    ('thread/read',{'threadId':thread['remote_id'],'includeTurns':True}),
                    ('thread/resume',{'threadId':thread['remote_id'],'excludeTurns':True,
@@ -598,8 +598,7 @@ class HostGateway:
         self.pipeline.transport = self.transport
         try:
             self.transport.start()
-            initialized = self.protocol.initialize()
-            if not schema_version_supported(initialized['userAgent']): raise PipelineError('UNVERIFIED_SERVER_VERSION')
+            self.protocol.initialize()  # Each requested RPC still has its own validators.
         except Exception as error:
             self.failed = True
             self.record_failure('initialize',error)
@@ -632,7 +631,9 @@ class HostGateway:
             # refused stop/steer or marks a rejected start FAILED; never replay.
             handled = {'thread/read','thread/start','turn/start','turn/steer','turn/interrupt','thread/archive',
                        'thread/resume','account/read','account/rateLimits/read','model/list'}
-            if method != 'thread/read' and (self.pipeline.policy['schema'] == 1 or method not in handled): self.failed = True
+            if (error.capability_code is None and method != 'thread/read'
+                    and (self.pipeline.policy['schema'] == 1 or method not in handled)):
+                self.failed = True
             self.record_failure(method,error)
             raise
         except Exception as error:
