@@ -661,19 +661,28 @@ class Fixtures(unittest.TestCase):
                 a.verify_runtime(self.base, {'schema': 2, 'runtime_source_root': str(source)})
 
     @contextmanager
-    def sdk_peer(self, *, mutate=False, lost=False, hang=False):
+    def sdk_peer(self, *, mutate=False, lost=False, hang=False, fixed=False, stale_catalog=False):
         """Faithful SDK-shaped in-process session; creating children is forbidden."""
         from legacy_tool_adapter import tool_definitions, SERVER_INFO
         from laf_shared_tools import CompositeSharedTools
         expected = CompositeSharedTools(SimpleNamespace(
             tools=tool_definitions(chat_mailbox=True,
-                codex_pipeline=True, experiments=True), call_tool=lambda *args: None, audit=None),
+                codex_pipeline=True, experiments=True, fixed_mailbox_discovery=fixed and not stale_catalog),
+            call_tool=lambda *args: None, audit=None),
             SimpleNamespace(call=lambda *args: None), server_info=SERVER_INFO).tools
         home = self.base / 'sdk-home'
         config = home / '.config/laf/plugin.json'
         config.parent.mkdir(parents=True)
+        runtime = self.base / 'runtime'
+        if fixed:
+            prefix = self.base / 'new-prefix'
+            planned = boot.prepare_prefix(prefix)
+            runtime = Path(planned['runtime'])
+            boot.configure_mailbox(prefix, task_id='00000000-0000-4000-8000-000000000001',
+                request_id='00000000-0000-4000-8000-000000000002',
+                request_sha256=a.digest(b'synthetic non-secret fixture'))
         config.write_text(a.packed({'schema': 2, 'runtime_source_root': str(ROOT / 'runtime'),
-                                    'runtime': str(self.base / 'runtime')}))
+                                    'runtime': str(runtime)}))
         calls, flags = [], {}
         class Session:
             def __init__(self, *args, **kwargs):
@@ -722,6 +731,23 @@ class Fixtures(unittest.TestCase):
             stack.enter_context(patch.object(a, 'verify_runtime', return_value=ROOT / 'runtime'))
             stack.enter_context(patch('subprocess.Popen', side_effect=AssertionError('No SDK child')))
             yield args, calls, flags
+
+    def test_bound_reference_catalog_is_derived_from_owner_state(self):
+        with self.sdk_peer(fixed=True) as (args, calls, flags):
+            result = asyncio.run(a.exercise(args))
+            self.assertEqual(result['status'], 'observed')
+            self.assertEqual([name for name, _ in calls], ['laf_router_status', 'codex_capabilities'])
+            self.assertTrue(flags['transport_closed'])
+            content = args.journal.read_text()
+            self.assertIn('registered', content)
+            self.assertNotIn('00000000-0000-4000-8000-000000000001', content)
+
+    def test_bound_reference_catalog_refuses_stale_explicit_only_tool(self):
+        with self.sdk_peer(fixed=True, stale_catalog=True) as (args, calls, flags):
+            with self.assertRaisesRegex(a.Refused, 'installed_catalog_mismatch'):
+                asyncio.run(a.exercise(args))
+            self.assertEqual(calls, [])
+            self.assertTrue(flags['transport_closed'])
 
     def test_exercise_sdk_protocol_path_closes_both_contexts(self):
         with self.sdk_peer() as (args, calls, flags):

@@ -69,8 +69,21 @@ calls return `BACKEND_UNCONFIGURED`, and once bound only the exact selected
 slot can be used. The frontend opens its own private mailbox store. Do not
 reuse an existing store to change the slot.
 
-Codex can register the non-secret question, ChatGPT can read the same slot
-and save its answer, and Codex can read the answer. This requires a separately
+Codex can register the non-secret question. In a fresh ordinary ChatGPT
+session with the approved private connection, explicitly call
+`chat_mailbox_get_request({"selector":"registered"})`. If the one registered
+request is pending, the result includes the question and the exact task ID,
+request ID and question hash to use for an explicit answer. Missing or
+answered requests return status only; the configured IDs, old question and
+answer are not returned. Codex reads the answer through the original
+explicit-ID tool.
+
+The selector must be the only argument when used; empty arguments and mixed
+selector/IDs are rejected. The alternative input schema is advertised only by
+a bound integrated stdio frontend. Other profiles retain their existing
+schemas. Refresh the same private connection's tool metadata and verify
+discovery in a new ChatGPT session; a local SDK catalog is not proof that the
+managed client accepts the alternative shape. This requires a separately
 approved private connection shared only among intended participants. The
 mailbox does not identify the caller, wake ChatGPT, or create a Codex task;
 the receiving ChatGPT session must already be active or be initiated by the
