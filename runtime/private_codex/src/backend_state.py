@@ -29,7 +29,7 @@ import os
 from pathlib import Path
 import re
 import stat
-from chat_mailbox import _json
+from chat_mailbox import TOOLS as MAILBOX_TOOLS, _json, validate_arguments as mailbox_arguments
 
 BACKENDS=('orchestrator','mailbox','mailbox_grants','codex_pipeline','experiments','router')
 # Retain read compatibility with a pinned snapshot's former deny marker.
@@ -85,12 +85,15 @@ def validate_state(value,runtime,raw_size):
   if set(value)!={'schema','unconfigured'} or raw_size>4096:raise ValueError('Invalid legacy backend configuration')
   return value
  keys={'schema','unconfigured','router','codex'}
- if value['schema']!=2 or not keys<=set(value) or set(value)-keys-{'orchestrator','scheduler'}:
+ if value['schema']!=2 or not keys<=set(value) or set(value)-keys-{'orchestrator','scheduler','mailbox'}:
   raise ValueError('Invalid operator binding record')
  prefix,project=bootstrap_paths(runtime)
  router,codex=value['router'],value['codex']
  if value.get('scheduler') is not None:scheduler_binding_policy(value['scheduler'])
  enabled=set()
+ if 'mailbox' in value:
+  mailbox_arguments(MAILBOX_TOOLS[1],value['mailbox'])
+  enabled.add('mailbox')
  orchestrator=value.get('orchestrator')
  if orchestrator is not None:
   if type(orchestrator) is not dict or orchestrator!={'transport':'owner-control-socket'}:

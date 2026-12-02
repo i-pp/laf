@@ -425,7 +425,7 @@ def doctor(prefix):
  return {'status':'prepared','prefix':str(prefix),'profile':'integrated-32','sdk':sdk,
          'policy':bundle.metadata(),'unconfigured_backends':[x for x in BACKENDS if x in unconfigured],
          'services_started':False,'services_probed':False,'network_used':False,'execution_ready':False,
-         'bindings':{name:('configured_not_probed' if operator_state is not None and operator_state.get(name) is not None else 'unconfigured') for name in ('router','codex','orchestrator','scheduler')},
+         'bindings':{name:('configured_not_probed' if operator_state is not None and operator_state.get(name) is not None else 'unconfigured') for name in ('router','codex','orchestrator','scheduler','mailbox')},
          'ordinary_dependencies':{name:shutil.which(name) is not None for name in ('unshare','mount','setpriv','bwrap','systemd-run')},
          'cgroup_and_namespace_admission':'not_probed',
          'limitations':['No SDK/account/native version or service readiness probe','Only explicitly bound backends can dispatch; configured is not service readiness','No daemon, model or Router lifecycle was started']}
@@ -522,6 +522,14 @@ def configure_orchestrator(prefix,*,dry_run=False):
  _operator_imports()
  return _binding_change(prefix,'orchestrator','orchestrator',
     lambda:{'transport':'owner-control-socket'},dry_run=dry_run)
+
+def configure_mailbox(prefix,*,task_id,request_id,request_sha256,dry_run=False):
+ _operator_imports()
+ from chat_mailbox import TOOLS,validate_arguments
+ slot={'task_id':task_id,'request_id':request_id,'request_sha256':request_sha256}
+ validate_arguments(TOOLS[1],slot)
+ return _binding_change(prefix,'mailbox','mailbox',lambda:slot,dry_run=dry_run)
+
 
 def configure_router(prefix,*,socket_path,models,dry_run=False):
  _operator_imports()
@@ -840,23 +848,25 @@ def activate_config(prefix,*,config=None,dry_run=False):
 def main(argv=None):
  if sys.version_info<(3,12):
   print('LAF requires Python 3.12 or later.',file=sys.stderr);return 1
- parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-codex','configure-resource-policy','snapshot-codex','daemon-command'))
+ parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-mailbox','configure-codex','configure-resource-policy','snapshot-codex','daemon-command'))
  parser.add_argument('--prefix',type=Path,required=True);parser.add_argument('--sdk-python',type=Path)
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
  parser.add_argument('--router-setup',type=Path,help='Owner descriptor for a new normal GPU+CPU Router plan; never starts')
  parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
  parser.add_argument('--code-mode-host-source',type=Path);parser.add_argument('--code-mode-host',type=Path);parser.add_argument('--code-mode-host-sha256')
+ parser.add_argument('--task-id');parser.add_argument('--request-id');parser.add_argument('--request-sha256')
  parser.add_argument('--sha256');parser.add_argument('--workspace',type=Path);parser.add_argument('--source',type=Path)
  parser.add_argument('--policy-file',type=Path,help='Protected private snapshot for explicit Codex or resource-policy selection')
  parser.add_argument('--policy-sha256',help='Expected SHA256 of the policy source raw bytes')
  try:
   args=parser.parse_args(argv)
-  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256') if getattr(args,name) is not None}
+  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256','task_id','request_id','request_sha256') if getattr(args,name) is not None}
   allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
+           'configure-mailbox':{'task_id','request_id','request_sha256'},
            'configure-codex':{'native','sha256','workspace','model','policy_file','policy_sha256','code_mode_host','code_mode_host_sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256','code_mode_host_source','code_mode_host_sha256'},'daemon-command':set()}
   if selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run:raise BootstrapError('Options do not match the explicit action')
-  required={'configure-router':{'socket','model'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
+  required={'configure-router':{'socket','model'},'configure-mailbox':{'task_id','request_id','request_sha256'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
   if required.get(args.action,set())-selected:raise BootstrapError('Explicit operator inputs are missing')
   if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run,
                   router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256)
@@ -865,6 +875,7 @@ def main(argv=None):
   elif args.action=='activate-config':result=activate_config(args.prefix,config=args.config,dry_run=args.dry_run)
   elif args.action=='configure-orchestrator':result=configure_orchestrator(args.prefix,dry_run=args.dry_run)
   elif args.action=='configure-router':result=configure_router(args.prefix,socket_path=args.socket,models=args.model,dry_run=args.dry_run)
+  elif args.action=='configure-mailbox':result=configure_mailbox(args.prefix,task_id=args.task_id,request_id=args.request_id,request_sha256=args.request_sha256,dry_run=args.dry_run)
   elif args.action=='configure-codex':result=configure_codex(args.prefix,binary=args.native,binary_sha256=args.sha256,workspace=args.workspace,models=args.model,policy_file=args.policy_file,policy_sha256=args.policy_sha256,code_mode_host=args.code_mode_host,code_mode_host_sha256=args.code_mode_host_sha256,dry_run=args.dry_run)
   elif args.action=='configure-resource-policy':result=configure_resource_policy(args.prefix,policy_file=args.policy_file,policy_sha256=args.policy_sha256,dry_run=args.dry_run)
   elif args.action=='snapshot-codex':result=snapshot_codex(args.prefix,source=args.source,expected_sha256=args.sha256,code_mode_host_source=args.code_mode_host_source,code_mode_host_sha256=args.code_mode_host_sha256,dry_run=args.dry_run)

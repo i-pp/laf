@@ -467,7 +467,9 @@ is intentional, not an assertion that the services have failed.
 
 The initial operator file `unconfigured-backends.json` leaves the ordinary
 orchestrator, mailbox, mailbox grants, Codex pipeline, experiments and Router
-unconfigured. Configure each backend through its supported operator setup.
+unconfigured. The [fixed mailbox setup](backend-configuration.md#one-fixed-mailbox-slot-in-the-private-stdio-frontend)
+can explicitly bind one owner-selected non-secret question slot for this
+private stdio frontend. It does not enable grants or wake either client.
 Missing optional configuration keeps the corresponding backend disabled.
 
 The binding commands above record operator configuration. Verify backend
