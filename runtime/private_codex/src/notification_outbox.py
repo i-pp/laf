@@ -7,6 +7,7 @@ transport that pins validated public IPs, preserves TLS hostname checks, and
 refuses redirects. No transport is configured by default.
 """
 # Modified 2026-11-13: allowlisted blockers and bounded read-only proof of persisted blocked input.
+# Modified 2026-12-02: allow the fixed correlated native capability refusal.
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import base64
@@ -41,6 +42,7 @@ EVENT_NAMES = {
 }
 BLOCKED_REASON_CODES = frozenset({
     'CATALOG_REJECTED',
+    'CODEX_CAPABILITY_UNSUPPORTED',
     'MODEL_NOT_AVAILABLE_OR_ALLOWED',
     'SUBSCRIPTION_AUTH_REQUIRED',
     'RESUME_REJECTED',

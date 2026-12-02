@@ -136,12 +136,26 @@ line/paragraph separator characters rejected.
 Thread echo may be absent or null. That is recorded as not reported, not matched.
 A different echo prevents dispatch/adoption. Acknowledged transport and even a
 matching echo do not prove actual model execution; execution and billing
-verification remain false. The inspected stable subset includes exact Codex
-0.171.0 and 0.167.0, alongside the existing 0.165.0 and 0.164.0-alpha.11.1 gates.
-The generated 0.171.0 schemas preserve the fields LAF sends and consumes.
-New optional catalog and thread filters and the item completion token count
-are outside LAF's contract. The offline regression checks the version boundary
-and selected fields without contacting a provider.
+verification remain false.
+
+LAF validates the Codex app-server operations it actually uses; it has no
+native version allowlist or promise that every release will work.
+An initialize response establishes the local transport only. The vendor
+[initialize response](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/src/protocol/v1.rs#L76-L88)
+does not negotiate supported RPCs; its user agent is provenance, not
+permission or readiness. Existing publisher/binary selection and owner
+checks are unchanged. LAF does not poll for a newer binary or probe
+write methods to discover whether they exist.
+
+An exact correlated method-not-found response reports
+`CODEX_CAPABILITY_UNSUPPORTED` for the requested operation. Other rejections,
+invalid acknowledgements and timeouts are not that signal. An unfamiliar
+archive/interrupt acknowledgement or turn status is unknown. A rejected
+interrupt is not a confirmed stop; unknown work retains its existing
+reconciliation and no-replay rules. Actual execution still needs the
+current authorized account and model, an allowed selection, an acknowledged
+workspace/provider/approval/read-only context and the normal resource
+admission. The MCP SDK interpreter/package policy is separate and unchanged.
 
 OAuth ownership, shared-tool ACLs, policy pins, ordinary-session limits and
 Router lifecycle remain separate and unchanged. Owner-filtered listings scan a
