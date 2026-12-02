@@ -28,7 +28,8 @@ from storage import STATES
 from scheduler import TASK_WAIT_REASONS
 from verification import normalize_acceptance
 from workspaces import spec
-from chat_mailbox import Mailbox, MailboxError, TOOLS as MAILBOX_TOOLS, validate_arguments as mailbox_arguments
+from chat_mailbox import (Mailbox, MailboxError, REGISTERED_SELECTOR, TOOLS as MAILBOX_TOOLS,
+                          validate_arguments as mailbox_arguments)
 from codex_pipeline import (TOOLS as PIPELINE_TOOLS, PipelineError,
                             tool_definitions as pipeline_tools, validate_arguments as pipeline_arguments)
 from experiments import (TOOLS as EXPERIMENT_TOOLS, EvidenceError, ExperimentStore,
@@ -119,7 +120,8 @@ def task_view(task):
     return result
 
 
-def tool_definitions(writes=False, chat_mailbox=False, codex_pipeline=False, experiments=False):
+def tool_definitions(writes=False, chat_mailbox=False, codex_pipeline=False, experiments=False,
+                     *, fixed_mailbox_discovery=False):
     identifier = {'type': 'string', 'pattern': UUID_PATTERN, 'maxLength': 36}
     def tool(name, description, properties, required=(), read=True):
         return {'name': name, 'description': description,
@@ -152,6 +154,14 @@ def tool_definitions(writes=False, chat_mailbox=False, codex_pipeline=False, exp
         for name, description, properties, needed, read in definitions:
             result.append(tool(name, description, properties, needed, read))
             result[-1]['annotations'].update(destructiveHint=False, idempotentHint=True)
+            if name == MAILBOX_TOOLS[1] and fixed_mailbox_discovery:
+                result[-1]['description'] += (' Use selector=registered alone to read the one pending request '
+                                              'without knowing its IDs. Empty or answered slots expose only status.')
+                schema = result[-1]['inputSchema']
+                schema['properties'] = {**common, 'selector': {'type': 'string', 'enum': [REGISTERED_SELECTOR]}}
+                schema['required'] = []
+                schema['oneOf'] = [{'required': list(needed), 'maxProperties': len(needed)},
+                                   {'required': ['selector'], 'maxProperties': 1}]
     if writes:
         result += [
             tool('orchestrator_submit_task', 'Queue one task under the operator-fixed workspace and acceptance policy. Reuse request_key after uncertain delivery.', {
@@ -191,8 +201,6 @@ class Adapter:
         if pipeline is not None and not allow_codex_pipeline: raise ValueError('Pipeline activation is explicit')
         if allow_codex_pipeline and pipeline is None: raise ValueError('Pipeline executor must be explicitly connected')
         self.pipeline = pipeline
-        self.tools = tool_definitions(writes=allow_writes, chat_mailbox=allow_chat_mailbox,
-                                      codex_pipeline=allow_codex_pipeline, experiments=allow_experiments)
         self.experiments = ExperimentStore.from_runtime(self.root) if allow_experiments and 'experiments' not in self.unconfigured else None
         self.mailbox = None
         fixed_slot = backend_state.get('mailbox') if backend_state is not None and backend_state['schema'] == 2 else None
@@ -200,8 +208,13 @@ class Adapter:
             # A schema2 fixed slot is for the integrated stdio startup only.
             # In particular, the HTTP shared-tools adapter cannot open this DB.
             self.unconfigured |= {'mailbox'}
+        self._fixed_mailbox_discovery = False
         if allow_chat_mailbox and 'mailbox' not in self.unconfigured:
             self.mailbox = Mailbox(self.root, fixed_slot=fixed_slot)
+            self._fixed_mailbox_discovery = fixed_slot is not None
+        self.tools = tool_definitions(writes=allow_writes, chat_mailbox=allow_chat_mailbox,
+                                      codex_pipeline=allow_codex_pipeline, experiments=allow_experiments,
+                                      fixed_mailbox_discovery=self._fixed_mailbox_discovery)
         self.grant = None
         if allow_mailbox_grants and not allow_chat_mailbox:raise ValueError('Mailbox grants require the existing mailbox tools')
         if allow_mailbox_grants and 'mailbox_grants' not in self.unconfigured:
@@ -247,6 +260,9 @@ class Adapter:
         if getattr(self, 'backend_state_sha256', None) is not None:
             check_snapshot(self.root, self.backend_state_sha256)
         if name not in {t['name'] for t in self.tools}: raise Invalid('Tool is not enabled')
+        discover = (name == MAILBOX_TOOLS[1] and type(arguments) is dict
+                    and arguments == {'selector': REGISTERED_SELECTOR}
+                    and self._fixed_mailbox_discovery)
         if name == 'orchestrator_status': fields(arguments, [])
         elif name in EXPERIMENT_TOOLS:
             try: experiment_arguments(name, arguments)
@@ -255,8 +271,9 @@ class Adapter:
             try: pipeline_arguments(name, arguments)
             except PipelineError as exc: raise Invalid(exc.code) from None
         elif name in MAILBOX_TOOLS:
-            try: mailbox_arguments(name, arguments)
-            except MailboxError as exc: raise Invalid(exc.code) from None
+            if not discover:
+                try: mailbox_arguments(name, arguments)
+                except MailboxError as exc: raise Invalid(exc.code) from None
         elif name == 'orchestrator_list_tasks':
             fields(arguments, ['limit', 'offset'])
             for k, default, low, high in [('limit', 20, 1, 50), ('offset', 0, 0, 1000000)]:
@@ -275,7 +292,8 @@ class Adapter:
         facts = {'call_id': call_id, 'tool': name,
                  'rpc_id_hash': hashlib.sha256(json.dumps(rpc_id).encode()).hexdigest()}
         if 'task_id' in arguments: facts['task_id'] = arguments['task_id']
-        if name in MAILBOX_TOOLS:
+        if discover: facts['selector'] = REGISTERED_SELECTOR
+        if name in MAILBOX_TOOLS and not discover:
             facts['request_id'] = arguments['request_id']
             facts['request_sha256'] = arguments['request_sha256']
         if 'request_key' in arguments: facts['request_key_hash'] = hashlib.sha256(arguments['request_key'].encode()).hexdigest()
@@ -312,8 +330,11 @@ class Adapter:
                         'structuredContent': content, 'isError': failed}
             if name in MAILBOX_TOOLS:
                 try:
-                    backend=(self.grant if self.grant is not None and arguments['task_id']==self.grant.policy.task_id else self.mailbox)
-                    data = backend.dispatch(name, arguments)
+                    if discover:
+                        data = self.mailbox.discover_registered()
+                    else:
+                        backend=(self.grant if self.grant is not None and arguments['task_id']==self.grant.policy.task_id else self.mailbox)
+                        data = backend.dispatch(name, arguments)
                     failed = False
                 except MailboxError as exc:
                     data, failed = exc.result(), True

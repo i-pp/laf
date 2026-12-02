@@ -59,7 +59,12 @@ manager command as a fallback.
 After an authorized owner switch, check the same Tunnel's readiness and fresh
 control-plane poll without reading its key. Then refresh the same connected
 client and fetch the actual catalog: version 0.1.0, all 29 exact contracts and no
-tools error, including `codex_models_list`. A cached 32-tool client inventory or
+tools error, including `codex_models_list`. For the fixed-mailbox binding, the
+`chat_mailbox_get_request` schema includes the explicit registered selector
+alternative; verify the fresh managed client imports and uses it. The local
+SDK acceptance derives the exact expected catalog from the checked binding,
+not from a tool result. A cached 29-tool catalog without that alternative
+does not qualify the bound profile. A cached 32-tool inventory or
 transport-ready response does not establish that the new candidate is served.
 Private owner evidence must also bind the running source/prefix to its archive.
 

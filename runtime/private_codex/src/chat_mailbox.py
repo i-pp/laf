@@ -18,6 +18,7 @@ ID_PATTERN = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 HASH_PATTERN = r'^[0-9a-f]{64}$'
 TOOLS = ('chat_mailbox_register_request', 'chat_mailbox_get_request',
          'chat_mailbox_save_answer', 'chat_mailbox_get_answer')
+REGISTERED_SELECTOR = 'registered'
 
 
 class MailboxError(ValueError):
@@ -115,11 +116,13 @@ class Mailbox:
         return root, allowed, policy_sha256
 
     def __init__(self, runtime, *, fixed_slot=None):
+        self._fixed_slot = None
         if fixed_slot is None:
             self.root, self.allowed, self.policy_sha256 = self.policy_snapshot(runtime)
         else:
             # Used only by the snapshot-checked integrated stdio frontend.
             validate_arguments(TOOLS[1], fixed_slot)
+            self._fixed_slot = dict(fixed_slot)
             self.root = Path(runtime).absolute()
             key = fixed_slot['task_id'], fixed_slot['request_id']
             self.allowed = {key: fixed_slot['request_sha256']}
@@ -181,6 +184,16 @@ class Mailbox:
                 if digest(row['answer']) != row['answer_sha256']:
                     raise MailboxError('MAILBOX_INTEGRITY_ERROR', 'UNKNOWN')
         return row
+
+    def discover_registered(self):
+        """Expose only the approved pending request, never configured/answered data."""
+        if self._fixed_slot is None:
+            raise MailboxError('FIXED_MAILBOX_REQUIRED')
+        result = self.dispatch(TOOLS[1], self._fixed_slot)
+        fields = ['status', 'persisted', 'automatic_retry', 'identity_verified']
+        if result['status'] == 'PENDING':
+            fields += ['task_id', 'request_id', 'request_sha256', 'request']
+        return {key: result[key] for key in fields}
 
     def dispatch(self, name, args):
         validate_arguments(name, args)

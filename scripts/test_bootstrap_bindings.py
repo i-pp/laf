@@ -218,8 +218,9 @@ class BindingTests(unittest.TestCase):
    with self.subTest(invalid=invalid),self.assertRaises(ValueError):
     validate_state(invalid,self.runtime,len(json.dumps(invalid).encode()))
 
- def test_vanilla_integrated_launcher_has_unchanged_catalog_and_only_the_fixed_slot(self):
+ def test_integrated_launcher_keeps_29_tools_and_discovers_only_the_registered_pending_slot(self):
   from chat_mailbox import TOOLS,digest
+  from legacy_tool_adapter import Invalid
   from laf_stdio_adapter import StdioRouterAdapter
   import laf_stdio_cli as cli
   spec=importlib.util.spec_from_file_location('mailbox_launcher',ROOT/'launcher.py')
@@ -229,6 +230,8 @@ class BindingTests(unittest.TestCase):
   self.assertIs(cli._components().adapter,StdioRouterAdapter)
   slot,_=self.mailbox(dry_run=True)
   catalogs=[]
+  discovery={'selector':'registered'}
+  hidden={'persisted':False,'identity_verified':False,'automatic_retry':False}
   def serve(adapter):
    try:
     catalogs.append(copy.deepcopy(adapter.tools));self.assertIsNone(adapter.grant)
@@ -239,8 +242,24 @@ class BindingTests(unittest.TestCase):
      return result['structuredContent']['data']
     if len(catalogs)==1:
      self.assertEqual(call(1,slot)['code'],'BACKEND_UNCONFIGURED')
+     with self.assertRaises(Invalid):call(1,discovery)
      self.assertFalse((self.runtime/'chat-mailbox.sqlite').exists())
     elif len(catalogs)==2:
+     # Seed only the disposable fixture DB with an unrelated persisted question.
+     # The passive read must use the approved key, never a table scan for a row.
+     unrelated='Unrelated synthetic question'
+     with adapter.mailbox._db() as db:
+      db.execute('INSERT INTO mailbox(task_id,request_id,request_sha256,request) VALUES(?,?,?,?)',
+                 ('00000000-0000-4000-8000-000000000006',
+                  '00000000-0000-4000-8000-000000000007',digest(unrelated),unrelated))
+     before=(self.runtime/'chat-mailbox.sqlite').read_bytes()
+     self.assertEqual(call(1,discovery),dict(hidden,status='NOT_FOUND'))
+     self.assertEqual((self.runtime/'chat-mailbox.sqlite').read_bytes(),before)
+     for invalid in ({},dict(discovery,**slot),dict(discovery,request_id=slot['request_id']),
+                     {'selector':'wrong'},{'selector':None},{'selector':['registered']}):
+      with self.subTest(invalid=invalid),self.assertRaises(Invalid):call(1,invalid)
+     for method in (0,2,3):
+      with self.assertRaises(Invalid):call(method,discovery)
      self.assertEqual(call(1,dict(slot,request_sha256='0'*64))['code'],'MAILBOX_SLOT_NOT_ALLOWED')
      self.assertEqual(call(1,dict(slot,request_id='00000000-0000-4000-8000-000000000003'))['code'],'MAILBOX_SLOT_NOT_ALLOWED')
      self.assertEqual(call(1,slot)['status'],'NOT_FOUND')
@@ -248,15 +267,30 @@ class BindingTests(unittest.TestCase):
     elif len(catalogs)==3:
      # A separately started stdio adapter reads the same private store.
      self.assertEqual(call(1,slot)['request'],'Synthetic question')
-     self.assertEqual(call(2,dict(slot,answer='Synthetic answer'))['status'],'ANSWERED')
+     def rpc(method,params,ident=None):
+      msg={'jsonrpc':'2.0','method':method,'params':params}
+      if ident is not None:msg['id']=ident
+      return adapter.handle(msg)
+     self.assertIn('result',rpc('initialize',{'protocolVersion':'2025-11-25','capabilities':{},
+                                             'clientInfo':{'name':'fixture','version':'1'}},21))
+     self.assertIsNone(rpc('notifications/initialized',{}))
+     self.assertEqual(rpc('tools/list',{},22)['result']['tools'],catalogs[-1])
+     self.assertEqual(rpc('tools/call',{'name':TOOLS[1]},23)['error']['code'],-32602)
+     pending=rpc('tools/call',{'name':TOOLS[1],'arguments':discovery},24)['result']['structuredContent']['data']
+     self.assertEqual(pending,dict(hidden,**slot,status='PENDING',request='Synthetic question',persisted=True))
+     # A receiving client uses the returned correlation, not a fixture input.
+     received_slot={key:pending[key] for key in ('task_id','request_id','request_sha256')}
+     self.assertEqual(call(2,dict(received_slot,answer='Synthetic answer'))['status'],'ANSWERED')
     else:
+     self.assertEqual(call(1,discovery),dict(hidden,status='ANSWERED',persisted=True))
+     self.assertEqual(call(1,slot)['request'],'Synthetic question')
      answer=call(3,dict(slot,expected_answer_sha256=digest('Synthetic answer')))
      self.assertEqual(answer['answer'],'Synthetic answer')
      self.assertFalse(answer['identity_verified']);self.assertFalse(answer['automatic_retry'])
      self.assertEqual(call(2,dict(slot,answer='Different answer'))['code'],'ANSWER_CONTENT_CONFLICT')
      # Active startup snapshot must fence state drift (even cosmetic).
      self.marker.write_bytes(self.marker.read_bytes()+b'\n')
-     with self.assertRaisesRegex(ValueError,'Backend binding changed'):call(1,slot)
+     with self.assertRaisesRegex(ValueError,'Backend binding changed'):call(1,discovery)
    finally:self.assertTrue(adapter.close(timeout=0))
    return 0
   parts=cli._components();parts.serve=serve
@@ -264,12 +298,19 @@ class BindingTests(unittest.TestCase):
    self.assertEqual(cli.main(command[3:]),0)
    self.mailbox()
    for _ in range(3):self.assertEqual(cli.main(command[3:]),0)
-  self.assertEqual(len(catalogs),4);self.assertTrue(all(value==catalogs[0] for value in catalogs))
+  self.assertEqual(len(catalogs),4);self.assertTrue(all(value==catalogs[1] for value in catalogs[1:]))
+  self.assertEqual({old['name'] for old,new in zip(catalogs[0],catalogs[1],strict=True) if old!=new},{TOOLS[1]})
+  without=next(t for t in catalogs[0] if t['name']==TOOLS[1])['inputSchema']
+  with_slot=next(t for t in catalogs[1] if t['name']==TOOLS[1])['inputSchema']
+  self.assertEqual(without['required'],list(slot));self.assertNotIn('selector',without['properties'])
+  self.assertEqual(with_slot['properties']['selector'],{'type':'string','enum':['registered']})
+  self.assertEqual(with_slot['oneOf'],[{'required':list(slot),'maxProperties':3},
+                                     {'required':['selector'],'maxProperties':1}])
 
  def test_schema2_fixed_slot_is_inaccessible_to_legacy_shared_frontend(self):
   from backend_state import state_sha256
   from chat_mailbox import TOOLS
-  from legacy_tool_adapter import Adapter
+  from legacy_tool_adapter import Adapter,Invalid,tool_definitions
   slot,_=self.mailbox()
   # Same constructor and state digest available to the HTTP composition.
   with patch('sqlite3.connect',side_effect=AssertionError('No mailbox DB outside integrated stdio')):
@@ -277,13 +318,15 @@ class BindingTests(unittest.TestCase):
        backend_state_sha256=state_sha256(self.marker.read_bytes()))
    try:
     self.assertIsNone(adapter.mailbox)
+    self.assertEqual(adapter.tools,tool_definitions(chat_mailbox=True))
+    with self.assertRaises(Invalid):adapter.call_tool(TOOLS[1],{'selector':'registered'},1)
     self.assertEqual(adapter.call_tool(TOOLS[1],slot,1)['structuredContent']['data']['code'],'BACKEND_UNCONFIGURED')
    finally:adapter.audit.close()
   self.assertFalse((self.runtime/'chat-mailbox.sqlite').exists())
 
  def test_legacy_mailbox_policy_without_marker_retains_existing_behavior(self):
   from chat_mailbox import TOOLS
-  from legacy_tool_adapter import Adapter
+  from legacy_tool_adapter import Adapter,Invalid,tool_definitions
   slot,_=self.mailbox(dry_run=True);self.marker.unlink()
   policy=self.runtime/'chat-mailbox-policy.json'
   policy.write_text(json.dumps({'schema':1,'allowed':[slot]}));policy.chmod(0o600)
@@ -291,6 +334,8 @@ class BindingTests(unittest.TestCase):
   try:
    request=dict(slot,request='Synthetic question')
    result=adapter.call_tool(TOOLS[0],request,1)
+   self.assertEqual(adapter.tools,tool_definitions(chat_mailbox=True))
+   with self.assertRaises(Invalid):adapter.call_tool(TOOLS[1],{'selector':'registered'},1)
    self.assertEqual(result['structuredContent']['data']['status'],'PENDING')
    self.assertEqual(result['structuredContent']['data']['policy_sha256'],hashlib.sha256(policy.read_bytes()).hexdigest())
   finally:adapter.audit.close()

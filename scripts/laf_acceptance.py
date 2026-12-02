@@ -444,15 +444,25 @@ async def exercise(args):
     from laf_shared_tools import CompositeSharedTools
     from types import SimpleNamespace
     from legacy_tool_adapter import SERVER_INFO
-    expected = CompositeSharedTools(SimpleNamespace(
-        tools=tool_definitions(chat_mailbox=True,
-                               codex_pipeline=True, experiments=True),
-        call_tool=lambda *a: None, audit=None), SimpleNamespace(call=lambda *a: None),
-        server_info=SERVER_INFO).tools
     binding = Path(value['runtime']) / 'unconfigured-backends.json'
     pins = {'config_sha256': digest(raw), **package}
+    fixed_mailbox = False
     if binding.exists():
-        pins['binding_sha256'] = digest(regular(binding, 16384))
+        if value['schema'] == 2:
+            from backend_state import load_state
+            state, binding_raw = load_state(binding.parent)
+            if state is None:
+                raise Refused('backend_binding_changed')
+            fixed_mailbox = state['schema'] == 2 and 'mailbox' in state
+        else:
+            binding_raw = regular(binding, 16384)
+        pins['binding_sha256'] = digest(binding_raw)
+    expected = CompositeSharedTools(SimpleNamespace(
+        tools=tool_definitions(chat_mailbox=True,
+                               codex_pipeline=True, experiments=True,
+                               fixed_mailbox_discovery=fixed_mailbox),
+        call_tool=lambda *a: None, audit=None), SimpleNamespace(call=lambda *a: None),
+        server_info=SERVER_INFO).tools
     def check_pin():
         check_configuration(config, binding, pins)
     from datetime import timedelta
