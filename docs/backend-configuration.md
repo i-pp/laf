@@ -39,11 +39,45 @@ before daemon, database or receipt use. Existing bindings are immutable.
 | Experiments | Optional benchmark evidence reader | Requires a selected owner-controlled manifest and SHA256, pinned sources and individually approved release projections. No benchmark execution or general accuracy claim follows. |
 
 The new-prefix supported binding commands are configure-router,
-configure-codex and configure-orchestrator. The other groups remain denied in
-this bootstrap unless a future separately reviewed setup path supplies their
-actual prerequisites. Existing owner-runtime configurations retain their old
-contracts. Never remove denial fields or copy an existing runtime database to
-make a new prefix appear configured.
+configure-codex, configure-orchestrator and configure-mailbox. Mailbox grants
+and experiments remain denied in this bootstrap. Existing owner-runtime
+configurations retain their old contracts. Never remove denial fields or copy
+an existing runtime database to make a new prefix appear configured.
+
+### One fixed mailbox slot in the private stdio frontend
+
+Use a new prepared prefix, before any daemon or database use. Select the exact
+operator-approved task UUID, request UUID and SHA-256 of the UTF-8 non-secret
+question bytes (including any newline). The binding contains only identifiers
+and a hash, not a question or answer. A hash is an equality check, not a
+secret or a grant. Do not bind a placeholder task or a request you did not
+approve.
+
+```sh
+BOOT="$PREFIX/runtime/integration/laf_bootstrap.py"
+python3 -B "$BOOT" configure-mailbox --prefix "$PREFIX" \
+  --task-id "$TASK_ID" --request-id "$REQUEST_ID" \
+  --request-sha256 "$REQUEST_SHA256" --dry-run
+```
+
+Apply in that same unused prefix by removing `--dry-run` only after checking
+the exact owner-selected values. This is a one-time binding; no rebinding,
+grant, registration, network request or database is created by configuration.
+Doctor may show `configured_not_probed`. Use the normal integrated stdio
+launch command. The 29-tool catalog is unchanged; while unbound, mailbox
+calls return `BACKEND_UNCONFIGURED`, and once bound only the exact selected
+slot can be used. The frontend opens its own private mailbox store. Do not
+reuse an existing store to change the slot.
+
+Codex can register the non-secret question, ChatGPT can read the same slot
+and save its answer, and Codex can read the answer. This requires a separately
+approved private connection shared only among intended participants. The
+mailbox does not identify the caller, wake ChatGPT, or create a Codex task;
+the receiving ChatGPT session must already be active or be initiated by the
+operator. Do not send secrets or treat the slot identifiers as access control.
+This binding is consumed only by the integrated stdio frontend; it is not
+enabled by the HTTP frontend, including the existing shared-tools path.
+Existing legacy mailbox configuration is unchanged.
 
 Modification notice (2026-11-15): configure-codex can import an explicitly
 selected non-secret schema2 policy snapshot. It preserves the existing validated

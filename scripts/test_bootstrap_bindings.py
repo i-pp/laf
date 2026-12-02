@@ -158,6 +158,143 @@ class BindingTests(unittest.TestCase):
   self.assertEqual(observed[0][0],expected);self.assertEqual(len(expected),29);self.assertEqual(observed[0][1],frozenset(['raw-router']))
   self.assertEqual(observed[0][2],frozenset(set(boot.BACKENDS)-{'router','codex_pipeline'}))
 
+
+ def mailbox(self,**kw):
+  from chat_mailbox import digest
+  inputs={'task_id':'00000000-0000-4000-8000-000000000001',
+          'request_id':'00000000-0000-4000-8000-000000000002',
+          'request_sha256':digest('Synthetic question')}
+  return inputs,boot.configure_mailbox(self.prefix,**inputs,**kw)
+
+ def test_fixed_mailbox_is_explicit_metadata_only_and_immutable(self):
+  before=self.marker.read_bytes();anchor=(self.prefix/'plugin.json').read_bytes()
+  with patch('sqlite3.connect',side_effect=AssertionError('No DB during configuration')):
+   slot,plan=self.mailbox(dry_run=True)
+   self.assertEqual(plan['status'],'planned');self.assertEqual(before,self.marker.read_bytes())
+   _,result=self.mailbox()
+   self.assertEqual(result['status'],'configured')
+   self.assertEqual(boot.doctor(self.prefix)['bindings']['mailbox'],'configured_not_probed')
+  self.assertEqual(self.state()['mailbox'],slot)
+  self.assertEqual(load_unconfigured(self.runtime),set(boot.BACKENDS)-{'mailbox'})
+  self.assertEqual((self.prefix/'plugin.json').read_bytes(),anchor)
+  self.assertEqual(sorted(x.name for x in self.runtime.iterdir()),['logs','unconfigured-backends.json'])
+  before=self.marker.read_bytes()
+  with self.assertRaises(ValueError):self.mailbox()
+  with self.assertRaises(ValueError):boot.configure_mailbox(self.prefix,**dict(slot,request_sha256='0'*64))
+  self.assertEqual(self.marker.read_bytes(),before)
+  self.assertFalse(result['services_started']);self.assertFalse(result['network_used'])
+
+ def test_mailbox_never_adopts_used_runtime(self):
+  before=self.marker.read_bytes();db=self.runtime/'chat-mailbox.sqlite'
+  db.write_bytes(b'original private state');db.chmod(0o600)
+  with patch('sqlite3.connect',side_effect=AssertionError('No DB during mailbox selection')),self.assertRaises(ValueError):
+   self.mailbox()
+  self.assertEqual(db.read_bytes(),b'original private state')
+  self.assertEqual(self.marker.read_bytes(),before)
+
+ def test_fixed_mailbox_state_rejects_missing_invalid_or_grant_selection(self):
+  from backend_state import validate_state
+  from contextlib import redirect_stderr,redirect_stdout
+  from io import StringIO
+  slot,_=self.mailbox(dry_run=True);before=self.marker.read_bytes()
+  with redirect_stderr(StringIO()):
+   self.assertEqual(boot.main(['configure-mailbox','--prefix',str(self.prefix),'--task-id',slot['task_id']]),1)
+  with self.assertRaises(ValueError):
+   boot.configure_mailbox(self.prefix,**dict(slot,request_sha256='bad'))
+  self.assertEqual(self.marker.read_bytes(),before)
+  argv=['configure-mailbox','--prefix',str(self.prefix),'--task-id',slot['task_id'],
+        '--request-id',slot['request_id'],'--request-sha256',slot['request_sha256']]
+  with redirect_stdout(StringIO()) as output:
+   self.assertEqual(boot.main(argv),0)
+  self.assertEqual(json.loads(output.getvalue())['backend'],'mailbox')
+  self.assertTrue(all(value not in output.getvalue() for value in slot.values()))
+  valid=self.state();self.assertEqual(valid['mailbox'],slot)
+  cases=(dict(valid,mailbox=None),dict(valid,mailbox={'allowed':[slot,slot]}),
+         dict(valid,mailbox=dict(slot,answer='no')),dict(valid,mailbox=dict(slot,task_id='bad')),
+         dict(valid,unconfigured=list(boot.BACKENDS)),
+         {key:value for key,value in valid.items() if key!='mailbox'},
+         dict(valid,unconfigured=[n for n in valid['unconfigured'] if n!='mailbox_grants']))
+  for invalid in cases:
+   with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+    validate_state(invalid,self.runtime,len(json.dumps(invalid).encode()))
+
+ def test_vanilla_integrated_launcher_has_unchanged_catalog_and_only_the_fixed_slot(self):
+  from chat_mailbox import TOOLS,digest
+  from laf_stdio_adapter import StdioRouterAdapter
+  import laf_stdio_cli as cli
+  spec=importlib.util.spec_from_file_location('mailbox_launcher',ROOT/'launcher.py')
+  launcher=importlib.util.module_from_spec(spec);spec.loader.exec_module(launcher)
+  command=launcher.arguments(launcher.read_config(self.prefix/'plugin.json'),ROOT)
+  self.assertIn('--laf-bootstrap-bindings',command)
+  self.assertIs(cli._components().adapter,StdioRouterAdapter)
+  slot,_=self.mailbox(dry_run=True)
+  catalogs=[]
+  def serve(adapter):
+   try:
+    catalogs.append(copy.deepcopy(adapter.tools));self.assertIsNone(adapter.grant)
+    self.assertEqual(len(adapter.tools),29)
+    self.assertIn('mailbox_grants',adapter.unconfigured)
+    def call(index,args):
+     result=adapter.call_tool(TOOLS[index],args,index)
+     return result['structuredContent']['data']
+    if len(catalogs)==1:
+     self.assertEqual(call(1,slot)['code'],'BACKEND_UNCONFIGURED')
+     self.assertFalse((self.runtime/'chat-mailbox.sqlite').exists())
+    elif len(catalogs)==2:
+     self.assertEqual(call(1,dict(slot,request_sha256='0'*64))['code'],'MAILBOX_SLOT_NOT_ALLOWED')
+     self.assertEqual(call(1,dict(slot,request_id='00000000-0000-4000-8000-000000000003'))['code'],'MAILBOX_SLOT_NOT_ALLOWED')
+     self.assertEqual(call(1,slot)['status'],'NOT_FOUND')
+     self.assertEqual(call(0,dict(slot,request='Synthetic question'))['status'],'PENDING')
+    elif len(catalogs)==3:
+     # A separately started stdio adapter reads the same private store.
+     self.assertEqual(call(1,slot)['request'],'Synthetic question')
+     self.assertEqual(call(2,dict(slot,answer='Synthetic answer'))['status'],'ANSWERED')
+    else:
+     answer=call(3,dict(slot,expected_answer_sha256=digest('Synthetic answer')))
+     self.assertEqual(answer['answer'],'Synthetic answer')
+     self.assertFalse(answer['identity_verified']);self.assertFalse(answer['automatic_retry'])
+     self.assertEqual(call(2,dict(slot,answer='Different answer'))['code'],'ANSWER_CONTENT_CONFLICT')
+     # Active startup snapshot must fence state drift (even cosmetic).
+     self.marker.write_bytes(self.marker.read_bytes()+b'\n')
+     with self.assertRaisesRegex(ValueError,'Backend binding changed'):call(1,slot)
+   finally:self.assertTrue(adapter.close(timeout=0))
+   return 0
+  parts=cli._components();parts.serve=serve
+  with patch.object(cli,'_components',return_value=parts),patch.object(cli.importlib.metadata,'version',return_value='1.30.0'):
+   self.assertEqual(cli.main(command[3:]),0)
+   self.mailbox()
+   for _ in range(3):self.assertEqual(cli.main(command[3:]),0)
+  self.assertEqual(len(catalogs),4);self.assertTrue(all(value==catalogs[0] for value in catalogs))
+
+ def test_schema2_fixed_slot_is_inaccessible_to_legacy_shared_frontend(self):
+  from backend_state import state_sha256
+  from chat_mailbox import TOOLS
+  from legacy_tool_adapter import Adapter
+  slot,_=self.mailbox()
+  # Same constructor and state digest available to the HTTP composition.
+  with patch('sqlite3.connect',side_effect=AssertionError('No mailbox DB outside integrated stdio')):
+   adapter=Adapter(self.runtime,allow_chat_mailbox=True,runtime_project_root=self.runtime.parent.parent,
+       backend_state_sha256=state_sha256(self.marker.read_bytes()))
+   try:
+    self.assertIsNone(adapter.mailbox)
+    self.assertEqual(adapter.call_tool(TOOLS[1],slot,1)['structuredContent']['data']['code'],'BACKEND_UNCONFIGURED')
+   finally:adapter.audit.close()
+  self.assertFalse((self.runtime/'chat-mailbox.sqlite').exists())
+
+ def test_legacy_mailbox_policy_without_marker_retains_existing_behavior(self):
+  from chat_mailbox import TOOLS
+  from legacy_tool_adapter import Adapter
+  slot,_=self.mailbox(dry_run=True);self.marker.unlink()
+  policy=self.runtime/'chat-mailbox-policy.json'
+  policy.write_text(json.dumps({'schema':1,'allowed':[slot]}));policy.chmod(0o600)
+  adapter=Adapter(self.runtime,allow_chat_mailbox=True,runtime_project_root=self.runtime.parent.parent)
+  try:
+   request=dict(slot,request='Synthetic question')
+   result=adapter.call_tool(TOOLS[0],request,1)
+   self.assertEqual(result['structuredContent']['data']['status'],'PENDING')
+   self.assertEqual(result['structuredContent']['data']['policy_sha256'],hashlib.sha256(policy.read_bytes()).hexdigest())
+  finally:adapter.audit.close()
+
  def test_actual_host_gateway_uses_one_binding_without_legacy_shadow_files(self):
   self.codex()
   from codex_host import HostGateway

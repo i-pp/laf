@@ -172,13 +172,14 @@ def tool_definitions(writes=False, chat_mailbox=False, codex_pipeline=False, exp
     return result
 
 
+# Modified 2026-12-02: restrict the bootstrap mailbox slot to integrated stdio.
 from backend_state import load_state, state_sha256, check_snapshot, tool_backend, blocked_result
 
 
 class Adapter:
     def __init__(self, root, allow_writes=False, allow_chat_mailbox=False, allow_mailbox_grants=False,
                  allow_codex_pipeline=False, pipeline=None, allow_experiments=False,
-                 runtime_project_root=None, backend_state_sha256=None):
+                 runtime_project_root=None, backend_state_sha256=None, _bootstrap_stdio=False):
         self.runtime_project_root = resolve_project_root(runtime_project_root)
         self.root = runtime_path(root, project_root=self.runtime_project_root)
         backend_state, backend_raw = load_state(self.root)
@@ -193,7 +194,14 @@ class Adapter:
         self.tools = tool_definitions(writes=allow_writes, chat_mailbox=allow_chat_mailbox,
                                       codex_pipeline=allow_codex_pipeline, experiments=allow_experiments)
         self.experiments = ExperimentStore.from_runtime(self.root) if allow_experiments and 'experiments' not in self.unconfigured else None
-        self.mailbox = Mailbox(self.root) if allow_chat_mailbox and 'mailbox' not in self.unconfigured else None
+        self.mailbox = None
+        fixed_slot = backend_state.get('mailbox') if backend_state is not None and backend_state['schema'] == 2 else None
+        if fixed_slot is not None and not (_bootstrap_stdio and backend_state_sha256 is not None):
+            # A schema2 fixed slot is for the integrated stdio startup only.
+            # In particular, the HTTP shared-tools adapter cannot open this DB.
+            self.unconfigured |= {'mailbox'}
+        if allow_chat_mailbox and 'mailbox' not in self.unconfigured:
+            self.mailbox = Mailbox(self.root, fixed_slot=fixed_slot)
         self.grant = None
         if allow_mailbox_grants and not allow_chat_mailbox:raise ValueError('Mailbox grants require the existing mailbox tools')
         if allow_mailbox_grants and 'mailbox_grants' not in self.unconfigured:

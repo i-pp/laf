@@ -1,5 +1,7 @@
 """Bounded local question/answer slots. No Chat activation or identity attestation."""
 
+# Modified 2026-12-02: reuse the bounded store with a pinned stdio bootstrap slot.
+
 from contextlib import contextmanager
 import hashlib
 import json
@@ -112,8 +114,17 @@ class Mailbox:
         policy_sha256 = hashlib.sha256(raw).hexdigest()
         return root, allowed, policy_sha256
 
-    def __init__(self, runtime):
-        self.root, self.allowed, self.policy_sha256 = self.policy_snapshot(runtime)
+    def __init__(self, runtime, *, fixed_slot=None):
+        if fixed_slot is None:
+            self.root, self.allowed, self.policy_sha256 = self.policy_snapshot(runtime)
+        else:
+            # Used only by the snapshot-checked integrated stdio frontend.
+            validate_arguments(TOOLS[1], fixed_slot)
+            self.root = Path(runtime).absolute()
+            key = fixed_slot['task_id'], fixed_slot['request_id']
+            self.allowed = {key: fixed_slot['request_sha256']}
+            canonical = {'schema': 1, 'allowed': [fixed_slot]}
+            self.policy_sha256 = digest(json.dumps(canonical, sort_keys=True, separators=(',', ':')))
         self.path = self.root / 'chat-mailbox.sqlite'
         try:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)

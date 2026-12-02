@@ -49,7 +49,7 @@ class StdioRouterAdapter(LegacyAdapter):
         self._audit_lock=threading.RLock()
         self._protocol_lock=threading.RLock()
         try:
-            super().__init__(root,**legacy_options)
+            super().__init__(root,_bootstrap_stdio=True,**legacy_options)
             self.legacy_tools=copy.deepcopy(self.tools)
             self.shared=CompositeSharedTools(_LegacyDispatch(self),router_app,
                                               server_info=SERVER_INFO)
