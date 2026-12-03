@@ -253,6 +253,29 @@ Its finite schema1 HostGateway policy has concurrency1, four thread records,
 sixteen task records and a120s turn budget. This does not change ordinary
 `maximum_sessions=8`, claim eight Codex turns, or establish provider quota.
 
+### Optional single ordinary slot on a new prefix
+
+To keep the reference deployment to one ordinary worker, add
+`--single-ordinary-slot` to the existing `prepare` command for a **new** prefix,
+including its dry run. Leaving it out keeps the existing default. This is not
+a Codex account setting or a replacement for the separate Codex pipeline
+concurrency policy.
+
+The option selects the legacy scheduler with one slot, without changing its
+stock CPU, RAM, PID, or other limits. The pipeline-enabled whole-pool check
+still needs at least 8.25 GiB of Linux `MemAvailable` with the shipped limits
+(6 GiB controller + 2 GiB runner + 256 MiB worker). This is an admission
+threshold, not the VM's configured RAM or proof that any request will start.
+Dry run reports the computed threshold without probing hardware or starting a
+backend. Source files remain byte-for-byte unchanged. Copied input drift
+refuses; generation changes still fence active daemons and workers.
+
+The choice is immutable through the supported interface. It cannot be combined
+with `configure-resource-policy` on the same prefix, or applied to an existing
+prefix. Do not edit or restore a binding marker manually; use a new reviewed
+prefix to change modes. This option does not reserve resources or configure a
+backend.
+
 ### Import an explicitly selected operator schema2 policy
 
 Modification notice (2026-11-15): an existing-host deployment can instead import

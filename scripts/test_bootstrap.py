@@ -64,6 +64,96 @@ class BootstrapTests(unittest.TestCase):
   result=self.prepare(dry_run=True)
   self.assertFalse(self.prefix.exists());self.assertEqual(result['status'],'planned')
   self.assertFalse(result['services_started']);self.assertFalse(result['execution_ready'])
+ def test_one_ordinary_slot_is_selected_only_at_new_prefix_prepare(self):
+  from backend_state import load_state
+  import scheduler
+  with patch('sqlite3.connect',side_effect=AssertionError('No database access in prefix preparation')):
+   planned=self.prepare(dry_run=True,single_ordinary_slot=True)
+   self.assertFalse(self.prefix.exists())
+   made=self.prepare(sdk_python=self.sdk,single_ordinary_slot=True)
+   project=self.prefix/'runtime/private_codex';runtime=project/'.runtime/main'
+   state,raw=load_state(runtime)
+   self.assertEqual(state['unconfigured'],list(bootstrap.BACKENDS))
+   self.assertIsNone(state['codex']);self.assertIsNone(state['router'])
+   self.assertFalse(made['services_started']);self.assertFalse(made['execution_ready'])
+   self.assertEqual(made['scheduler_selection'],planned['scheduler_selection'])
+   self.assertEqual(made['scheduler_selection']['pipeline_minimum_mem_available_bytes'],int(8.25*1024**3))
+   self.assertEqual(sorted(p.name for p in runtime.iterdir()),['logs','unconfigured-backends.json'])
+   self.assertFalse(list((self.prefix/'receipts').iterdir()))
+   with self.assertRaises(bootstrap.BootstrapError):self.prepare(single_ordinary_slot=True)
+   self.assertEqual(load_state(runtime)[1],raw)
+   with patch.object(bootstrap,'read_operator_document',side_effect=AssertionError('Existing selection must refuse before reading a new policy input')):
+    with self.assertRaisesRegex(bootstrap.BootstrapError,'scheduler binding is immutable|backend binding is immutable'):
+     bootstrap.configure_resource_policy(self.prefix,policy_file=self.parent/'unused.json',policy_sha256='0'*64)
+   self.assertEqual(bootstrap.doctor(self.prefix)['bindings']['scheduler'],'configured_not_probed')
+   native=self.parent/'native';native.write_bytes(b'\x7fELFsynthetic-not-executable-test-data');native.chmod(0o500)
+   bootstrap.configure_codex(self.prefix,binary=native,binary_sha256=hashlib.sha256(native.read_bytes()).hexdigest(),
+       workspace=self.prefix/'workspace',models=['synthetic-test-model'])
+   self.assertEqual(load_state(runtime)[0]['scheduler'],state['scheduler'])
+   command=bootstrap.daemon_command(self.prefix)
+   self.assertFalse(command['services_started'])
+   self.assertEqual(command['scheduler_admission_mode'],'legacy')
+   self.assertFalse(command['ordinary_maximum_sessions_unchanged'])
+   self.assertEqual(command['pipeline_concurrency'],1)
+   source=ROOT/'runtime/private_codex'
+   for name in ('scheduler-config.json','resource-limits.json'):
+    self.assertEqual((project/name).read_bytes(),(source/name).read_bytes())
+   with patch.object(scheduler,'CONFIG',project/'scheduler-config.json'):
+    chosen=scheduler.configuration(codex_pipeline=True)
+    ordinary=scheduler.configuration()
+    self.assertEqual(scheduler.require_pool_generation(chosen),chosen)
+   stock=scheduler.validate_configuration(json.loads((source/'scheduler-config.json').read_bytes()),
+       codex_pipeline=True,runner_policy=json.loads((source/'resource-limits.json').read_bytes()))
+   self.assertEqual(scheduler.session_memory_envelope(stock),24*1024**3)
+   self.assertEqual(chosen['maximum_sessions'],1);self.assertEqual(ordinary['maximum_sessions'],1)
+   self.assertFalse(scheduler.resource_only(chosen))
+   self.assertNotEqual(chosen['pool_generation'],ordinary['pool_generation'])
+   self.assertEqual({k:v for k,v in chosen.items() if k not in ('maximum_sessions','pool_generation','bootstrap_bindings_sha256')},
+                    {k:v for k,v in stock.items() if k not in ('maximum_sessions','pool_generation')})
+   synthetic_meminfo=self.parent/'meminfo';minimum=scheduler.session_memory_envelope(chosen)//1024
+   with patch.object(scheduler,'MEMINFO',synthetic_meminfo):
+    for available in (minimum-1,None):
+     synthetic_meminfo.write_text('MemAvailable: '+str(available)+' kB\n')
+     with self.assertRaises(scheduler.ResourceExceeded):scheduler.require_pool_headroom(chosen)
+    synthetic_meminfo.write_text('MemAvailable: '+str(minimum)+' kB\n')
+    self.assertEqual(scheduler.require_pool_headroom(chosen),minimum*1024)
+ def test_one_slot_refuses_copied_input_and_active_generation_tampering(self):
+  from backend_state import load_state
+  import scheduler
+  self.prepare(single_ordinary_slot=True)
+  project=self.prefix/'runtime/private_codex';runtime=project/'.runtime/main';marker=runtime/'unconfigured-backends.json'
+  with patch.object(scheduler,'CONFIG',project/'scheduler-config.json'):
+   chosen=scheduler.configuration(codex_pipeline=True);_,original=load_state(runtime)
+   for name in ('scheduler-config.json','resource-limits.json'):
+    path=project/name;stock=path.read_bytes()
+    path.write_bytes(stock+b' ')
+    with self.assertRaises(ValueError):load_state(runtime)
+    with self.assertRaises(scheduler.PoolPolicyError):scheduler.require_pool_generation(chosen)
+    path.write_bytes(stock)
+   for change in ('profile','hash','unknown_field','removed'):
+    state=json.loads(original)
+    if change=='profile':state['scheduler']['profile']='unsupported'
+    elif change=='hash':state['scheduler']['source_sha256']['scheduler-config.json']='0'*64
+    elif change=='unknown_field':state['scheduler']['pipeline_daemon_memory_bytes']=1
+    else:state.pop('scheduler')
+    marker.write_text(json.dumps(state))
+    with self.assertRaises(scheduler.PoolPolicyError):scheduler.require_pool_generation(chosen)
+    if change!='removed':
+     with self.assertRaises(ValueError):load_state(runtime)
+   marker.write_bytes(original)
+   self.assertEqual(scheduler.require_pool_generation(chosen),chosen)
+ def test_one_slot_never_converts_resource_mode_or_reclassifies_its_import(self):
+  from backend_state import scheduler_binding_policy
+  import scheduler
+  project=ROOT/'runtime/private_codex';stock=json.loads((project/'scheduler-config.json').read_bytes())
+  runner=json.loads((project/'resource-limits.json').read_bytes())
+  stock['resource_admission']={'schema':3,'admission_mode':'resources'}
+  with self.assertRaisesRegex(ValueError,'stock legacy'):scheduler.single_ordinary_configuration(stock,runner)
+  with self.assertRaisesRegex(ValueError,'Invalid scheduler policy binding'):
+   scheduler_binding_policy({'profile':'legacy-single','source_sha256':{}})
+  with patch('sys.stderr',io.StringIO()):
+   self.assertNotEqual(bootstrap.main(['doctor','--prefix',str(self.prefix),'--single-ordinary-slot']),0)
+  self.assertFalse(self.prefix.exists())
  def test_real_source_and_configs_anchor_new_runtime_without_copying_state(self):
   result=self.prepare();self.assertEqual(result['status'],'prepared')
   project=self.prefix/'runtime/private_codex';runtime=project/'.runtime/main'

@@ -73,7 +73,7 @@ def _selector_stat(path):
 
 def configuration(*, codex_pipeline=False):
     """Select immutable bootstrap policy without changing packaged source."""
-    from backend_state import FILE, load_state, scheduler_binding_policy, state_sha256
+    from backend_state import FILE, load_state, scheduler_binding_policy, single_ordinary_settings, state_sha256
     project = CONFIG.parent
     runtime = project / '.runtime/main'
     marker = runtime / FILE
@@ -81,9 +81,12 @@ def configuration(*, codex_pipeline=False):
         state, raw = load_state(runtime)
         if state is None:
             raise ValueError('Bootstrap scheduler binding disappeared')
-        if state.get('scheduler') is not None:
-            value = validate_configuration(scheduler_binding_policy(state['scheduler']),
-                                           codex_pipeline=codex_pipeline)
+        binding = state.get('scheduler')
+        if binding is not None:
+            value = (single_ordinary_settings(binding, project, codex_pipeline=codex_pipeline)
+                     if 'profile' in binding else
+                     validate_configuration(scheduler_binding_policy(binding),
+                                            codex_pipeline=codex_pipeline))
             value.pop('pool_generation')
             value['bootstrap_bindings_sha256'] = state_sha256(raw)
             value['pool_generation'] = hashlib.sha256(
@@ -103,7 +106,7 @@ def configuration(*, codex_pipeline=False):
     return validate_configuration(value, codex_pipeline=codex_pipeline)
 
 
-def validate_configuration(value, *, codex_pipeline=False):
+def validate_configuration(value, *, codex_pipeline=False, runner_policy=None):
     """Validate a decoded operator snapshot; never open resource state or a peer."""
     value = copy.deepcopy(value)
     if type(codex_pipeline) is not bool:
@@ -128,7 +131,7 @@ def validate_configuration(value, *, codex_pipeline=False):
             value['maximum_sessions'] = None
             if codex_pipeline and 'pipeline' not in value['resource_admission']:
                 raise ValueError('Resource-only pipeline profile is not configured')
-    runner_policy = policy()
+    runner_policy = policy() if runner_policy is None else policy(runner_policy)
     for name, maximum in [("poll_seconds", 5), ("task_timeout", 3600), ("shutdown_seconds", 30)]:
         v = value[name]
         if type(v) not in [float, int] or not 0 < v <= maximum or not math.isfinite(v):
@@ -165,6 +168,15 @@ def validate_configuration(value, *, codex_pipeline=False):
     value["pool_generation"] = hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
     return value
+
+
+def single_ordinary_configuration(stock, runner_policy, *, codex_pipeline=False):
+    """Validate the stock legacy limits, then select only one ordinary slot."""
+    if type(stock) is not dict or 'resource_admission' in stock:
+        raise ValueError("Single ordinary slot requires the stock legacy scheduler")
+    validate_configuration(stock, codex_pipeline=codex_pipeline, runner_policy=runner_policy)
+    return validate_configuration({**stock, 'maximum_sessions': 1},
+                                  codex_pipeline=codex_pipeline, runner_policy=runner_policy)
 
 
 def require_pool_generation(settings, *, codex_pipeline=None):
