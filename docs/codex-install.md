@@ -42,10 +42,186 @@ Router and private receipt directory. Do not copy another person's credentials
 or runtime. Local Core/Router needs no OpenAI account; optional Codex operations
 use that operator's separately authorized installation.
 
-For a NEW independent prefix instead of reusing existing runtime state, see the
-[source prepare/configure flow](bootstrap.md). It provides explicit backend
-bindings and optional protected native copying, not automatic SDK/model/service
-provisioning or a complete clean-host Quick Start.
+On a fresh host, start with the install-only check below. It does not need
+a Codex sign-in or an inference backend.
+
+## Verify a fresh online install
+
+**Pass condition:** in a new private workspace, install the reviewed MCP SDK,
+load it from its isolated Python, and get `status: prepared` from the installed
+LAF runtime's `doctor` command. Keep backend settings unconfigured. This is the
+install-only check, not a complete production setup.
+
+1. On Linux x86-64, use an existing CPython 3.12 or 3.14 with `venv` and pip
+   22.3 or newer. Allow official dependency acquisition only for the SDK
+   preparation step. From the root of the exact reviewed source checkout,
+   build a source-only ZIP into a new private workspace:
+
+   Use the following from the root of that reviewed checkout; the path check
+   reuses its bootstrap directory validator before creating a workspace.
+
+   ```sh
+   REVIEWED_ROOT="$(pwd -P)"
+   VERIFY_PARENT="${XDG_DATA_HOME:-$HOME/.local/share}/laf/verification"
+
+   verify_laf_directory() {
+     python3 -I -B - "$REVIEWED_ROOT" "$1" "$2" <<'PY'
+   import os
+   from pathlib import Path
+   import runpy
+   import stat
+   import sys
+
+   root, value, mode = sys.argv[1:]
+   path = Path(value)
+   if not path.is_absolute() or str(path) != value or ".." in path.parts:
+       raise SystemExit("Expected a canonical absolute verification path")
+   bootstrap = runpy.run_path(str(Path(root) / "runtime/integration/laf_bootstrap.py"))
+   protect = bootstrap["protected_directory"]
+
+   try:
+       if mode == "create":
+           for directory in reversed((path, *path.parents)):
+               if directory == directory.parent:
+                   continue
+               try:
+                   directory.lstat()
+               except FileNotFoundError:
+                   parent_fd = protect(directory.parent)
+                   try:
+                       os.mkdir(directory.name, 0o700, dir_fd=parent_fd)
+                   finally:
+                       os.close(parent_fd)
+               os.close(protect(directory))
+       fd = protect(path)
+       try:
+           info = os.fstat(fd)
+           if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+               raise ValueError("Expected an owner-only directory")
+       finally:
+           os.close(fd)
+   except (OSError, ValueError):
+       raise SystemExit("Verification directory or an ancestor is not protected") from None
+   PY
+   }
+
+   laf_archive_hash() {
+     HASH_LINE="$(sha256sum < "$1")" || return 1
+     HASH_VALUE="${HASH_LINE%% *}"
+     case "$HASH_VALUE" in ''|*[!0-9a-f]*) return 1 ;; esac
+     [ "${#HASH_VALUE}" -eq 64 ] && printf '%s\n' "$HASH_VALUE"
+   }
+
+   unset WORK BUILD_ARCHIVE ARCHIVE ARCHIVE_SHA256
+   if verify_laf_directory "$VERIFY_PARENT" create &&
+      WORK="$(mktemp -d -- "$VERIFY_PARENT/run.XXXXXXXX")" &&
+      verify_laf_directory "$WORK" check; then
+     BUILD_ARCHIVE="$WORK/laf-0.1.0-source.zip"
+     if python3 -I -B "$REVIEWED_ROOT/scripts/check_release_names.py" --checkout "$REVIEWED_ROOT" &&
+        python3 -B "$REVIEWED_ROOT/scripts/build-integrated-source.py" --output "$BUILD_ARCHIVE" &&
+        python3 -I -B "$REVIEWED_ROOT/scripts/check_release_names.py" "$BUILD_ARCHIVE" &&
+        ARCHIVE_SHA256="$(laf_archive_hash "$BUILD_ARCHIVE")"; then
+       ARCHIVE="$BUILD_ARCHIVE"
+       printf 'Verified source ZIP: %s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE"
+     else
+       unset ARCHIVE ARCHIVE_SHA256
+       printf 'Source ZIP build or verification failed. Stop here.\n' >&2
+       false
+     fi
+   else
+     unset WORK ARCHIVE ARCHIVE_SHA256
+     printf 'Cannot create a private verification workspace under %s. Stop here.\n' "$VERIFY_PARENT" >&2
+     false
+   fi
+   ```
+
+   Each run gets a separate owner-only folder under the LAF data directory,
+   not a temporary system path or global LAF or Codex configuration. Do not
+   change permissions on shared folders to make the check pass. Keep the
+   source identity and printed archive digest with the check record. The
+   filename and component version do not establish that an archive was released.
+
+2. Extract only the checked archive into a new directory. Inspect the Python
+   environment, then prepare a reviewed dependency bundle from that source:
+
+   ```sh
+   if [ -n "${WORK:-}" ] && [ -n "${ARCHIVE:-}" ] && [ -n "${ARCHIVE_SHA256:-}" ] &&
+      verify_laf_directory "$WORK" check &&
+      [ "$(laf_archive_hash "$ARCHIVE")" = "$ARCHIVE_SHA256" ]; then
+     mkdir -m 700 -- "$WORK/source" &&
+       python3 -m zipfile -e "$ARCHIVE" "$WORK/source" &&
+       cd "$WORK/source" &&
+       python3 -I -B scripts/laf-sdk.py inspect --bundle "$WORK/sdk-bundle" --prefix "$WORK/sdk"
+   else
+     unset ARCHIVE ARCHIVE_SHA256
+     printf 'No verified source ZIP for this workspace. Stop here.\n' >&2
+     false
+   fi
+   ```
+
+   Only if inspection reports `ready_for_explicit_action` with no preflight
+   issues, acquire the official metadata and wheels:
+
+   ```sh
+   python3 -I -B scripts/laf-sdk.py prepare --bundle "$WORK/sdk-bundle" --prefix "$WORK/sdk"
+   ```
+
+   Review the emitted `review.json` and use that exact review's
+   `install_dry_run_command`, then `install_command`. The install uses only the
+   reviewed local wheels; the overall fresh-install check remains online.
+   Do not bypass a refusal or reuse another bundle's review hash. A previously
+   verified SDK can be reused by explicit reference for runtime preparation, but
+   that does not count as a fresh SDK installation. See the
+   [SDK guide](laf-sdk-install.md) for the lock and dependency checks.
+
+3. Confirm the actual installed SDK, then dry-run, prepare and check the new
+   runtime. Do not activate or reconfigure an existing client for this check.
+
+   ```sh
+   SDK_PYTHON="${WORK:?Create the verification workspace first}/sdk/venv/bin/python"
+   PREFIX="$WORK/laf-runtime"
+   BOOT=runtime/integration/laf_bootstrap.py
+
+   "$SDK_PYTHON" -I -B -c 'from importlib.metadata import version; import mcp; print(version("mcp"))' &&
+     python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" --dry-run
+   ```
+
+   Only after reviewing those results, prepare the new prefix and run the
+   copied `doctor` command:
+
+   ```sh
+   python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" &&
+     python3 -B "$PREFIX/runtime/integration/laf_bootstrap.py" doctor --prefix "$PREFIX"
+   ```
+
+   Record the SDK install receipt, import/version and `doctor` results. For this
+   source, the reviewed SDK is MCP 1.30.0. Require `prepared` with the expected
+   unconfigured backends and no started services. Treat `execution_ready: false`
+   as expected here. `doctor` reports interpreter metadata; it does not replace
+   the actual SDK import or prove that a backend will start.
+
+**Evidence scope:** an earlier development candidate (`0d604e75`) passed the
+fresh Ubuntu 26.04.1 online install and a separate local SDK stdio check
+(29 exact schemas and unconfigured backends refused without dispatch). That
+same earlier candidate also passed a separate native Codex 0.173.0 loader check
+with one plugin, one server and 29 schemas. A later candidate (`01cb4050`) passed
+reviewed SDK installation and runtime preparation into another new prefix on
+the test host; the earlier native loader check is not evidence for that later
+ZIP. These are versioned observations, not a support range.
+
+The reviewed MCP SDK version and wheel hashes are reproducibility requirements
+for this installation; the integrated frontend in this checkout still requires
+SDK 1.30.0 at startup. The Codex client and its app-server are separate:
+the installed client must provide the required loader/registration features,
+and the pipeline checks the requested operation's capabilities rather than
+a Codex version allowlist. Record the actual native version and check discovery
+separately before claiming support on a candidate. If testing an installed
+client, the [isolated runner's inspect step](installed-acceptance.md#isolated-installed-runner)
+checks the actual SDK and catalog without generation; native loader evidence is
+separate. This install-only checklist does not
+establish real account/provider execution, Router readiness, an external
+ChatGPT connection, or release completion. For explicit backend configuration,
+see [new private runtime setup](bootstrap.md).
 
 ## Existing owner host: simplest supported path
 
@@ -69,7 +245,10 @@ status reads before attempting actions. Do not run a model merely as discovery.
 
 The checkout also includes portable `plugin.json`/`mcp.json`, a matching
 `.codex-plugin/plugin.json` compatibility overlay, Codex `.mcp.json`, and
-`.agents/plugins/marketplace.json`. Codex CLI 0.167.0 exposes these commands:
+`.agents/plugins/marketplace.json`. The commands below were observed with
+Codex CLI 0.167.0; confirm the corresponding marketplace and plugin commands
+in your installed client's help output. The observed version is not a minimum
+or a guarantee for other releases.
 
 Use a source-only ZIP built by `scripts/build-integrated-source.py`, extracted
 under a new private directory, rather than registering a Git checkout. The
@@ -139,8 +318,9 @@ Router5 component already has its own 0.1.0 version. JSON Schema URLs containing
 refreshing tools alone does not establish that the listing has changed.
 
 No npm/uvx wrapper is published here. Those wrappers would not remove the daemon,
-policy, auth, model and owner-socket prerequisites. Clean-host/second-PC setup,
-8-16 GB VRAM hardware acceptance and all supported backend functionality remain open.
+policy, auth, model and owner-socket prerequisites. A fresh online install-only
+check is separate from provisioning all working backends on another host.
+8-16 GB VRAM hardware acceptance and backend execution are not established here.
 
 The commands were checked against the installed CLI's `--help`; the completed
 loader/discovery check has the exact historical scope above. These examples are

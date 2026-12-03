@@ -120,6 +120,8 @@ The listed sizes are downloads. Shared graphics memory draws from system DRAM.
 
 Use Linux with Python 3.12 or later and install [MCP SDK 1.30.0](docs/laf-sdk-install.md).
 The SDK installer supports CPython 3.12 and 3.14 on Linux x86-64.
+For a fresh host, [verify the online SDK installation and private runtime](docs/codex-install.md#verify-a-fresh-online-install)
+before setting up a client or a backend.
 
 - [Standalone local Codex plugin](docs/laf-codex-local-marketplace.md):
   build the local-only marketplace from this source tree and connect Codex to
