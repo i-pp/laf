@@ -36,6 +36,8 @@ BACKENDS=('orchestrator','mailbox','mailbox_grants','codex_pipeline','experiment
 _RETAINED_BACKEND_ORDER=(BACKENDS[0],'local_helper',*BACKENDS[1:])
 FILE='unconfigured-backends.json'
 LIMIT=16384
+SINGLE_ORDINARY_PROFILE='legacy-single'
+SINGLE_ORDINARY_FILES=('scheduler-config.json','resource-limits.json')
 
 def file_identity(info):
  return [info.st_dev,info.st_ino,info.st_uid,info.st_mode,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
@@ -76,6 +78,26 @@ def scheduler_binding_policy(binding):
  if not resource_only(checked):raise ValueError('Explicit resource-only scheduler policy required')
  return _json(raw)
 
+def single_ordinary_settings(binding,project,*,codex_pipeline=False):
+ # The binding grants no paths or cap overrides. Read just the two prepared
+ # owner-private files, with their exact source bytes pinned at prepare time.
+ if (type(binding) is not dict or set(binding)!={'profile','source_sha256'}
+     or binding['profile']!=SINGLE_ORDINARY_PROFILE or type(binding['source_sha256']) is not dict
+     or set(binding['source_sha256'])!=set(SINGLE_ORDINARY_FILES)
+     or any(type(value) is not str or not re.fullmatch('[a-f0-9]{64}',value)
+            for value in binding['source_sha256'].values())):
+  raise ValueError('Invalid single-slot scheduler binding')
+ from experiments import safe_read
+ from scheduler import single_ordinary_configuration
+ configured=[]
+ for name in SINGLE_ORDINARY_FILES:
+  raw=safe_read(str(project),name,LIMIT,private=True)
+  if hashlib.sha256(raw).hexdigest()!=binding['source_sha256'][name]:
+   raise ValueError('Copied scheduler input changed after single-slot selection')
+  configured.append(_json(raw))
+ return single_ordinary_configuration(*configured,codex_pipeline=codex_pipeline)
+
+
 def validate_state(value,runtime,raw_size):
  if (type(value) is not dict or type(value.get('schema')) is not int or type(value.get('unconfigured')) is not list
      or any(type(x) is not str or x not in _RETAINED_BACKEND_ORDER for x in value['unconfigured'])
@@ -89,7 +111,10 @@ def validate_state(value,runtime,raw_size):
   raise ValueError('Invalid operator binding record')
  prefix,project=bootstrap_paths(runtime)
  router,codex=value['router'],value['codex']
- if value.get('scheduler') is not None:scheduler_binding_policy(value['scheduler'])
+ binding=value.get('scheduler')
+ if binding is not None:
+  if type(binding) is dict and 'profile' in binding:single_ordinary_settings(binding,project)
+  else:scheduler_binding_policy(binding)
  enabled=set()
  if 'mailbox' in value:
   mailbox_arguments(MAILBOX_TOOLS[1],value['mailbox'])

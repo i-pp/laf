@@ -314,7 +314,7 @@ def _router_setup(prefix, descriptor, sha256):
  return host,cfg,plan
 
 
-def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None):
+def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None,single_ordinary_slot=False):
  if sys.version_info<(3,12):raise BootstrapError('LAF requires Python 3.12 or later.')
  prefix=safe_path(prefix,new=True);sdk=sdk_reference(sdk_python)
  if router_setup is None and router_setup_sha256 is not None:
@@ -326,6 +326,19 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
             'expected_version':'git:'+POLICY_COMMIT,'expected_sha256':POLICY_SHA256}
  load_snapshot(RUNTIME/'private_codex',selection)
  payload=source_snapshot();launcher=read_source(PACKAGE/'launcher.py')
+ initial_state={'schema':1,'unconfigured':list(BACKENDS)}
+ single_summary=None
+ if type(single_ordinary_slot) is not bool:raise BootstrapError('Single ordinary slot selection must be explicit')
+ if single_ordinary_slot:
+  from backend_state import SINGLE_ORDINARY_PROFILE,SINGLE_ORDINARY_FILES
+  from scheduler import session_memory_envelope,single_ordinary_configuration
+  raw={name:payload['private_codex/'+name] for name in SINGLE_ORDINARY_FILES}
+  stock,runner=(decode(raw[name]) for name in SINGLE_ORDINARY_FILES)
+  settings=single_ordinary_configuration(stock,runner,codex_pipeline=True)
+  initial_state.update(schema=2,codex=None,router=None,scheduler={'profile':SINGLE_ORDINARY_PROFILE,
+                       'source_sha256':{name:hashlib.sha256(value).hexdigest() for name,value in raw.items()}})
+  single_summary={'profile':SINGLE_ORDINARY_PROFILE,'ordinary_maximum_sessions':settings['maximum_sessions'],
+                  'pipeline_minimum_mem_available_bytes':session_memory_envelope(settings)}
  project=prefix/'runtime/private_codex';runtime=project/'.runtime/main'
  config={'schema':2,'profile':'integrated-32','sdk_python':sdk,'runtime':str(runtime),'runtime_project_root':str(project),
          'runtime_source_root':str(prefix/'runtime'),'router_socket':None,'receipt_directory':str(prefix/'receipts'),
@@ -334,6 +347,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
          'runtime':str(runtime),'project':str(project),'source_files':len(payload),'source_bytes':sum(map(len,payload.values())),
          'unconfigured_backends':list(BACKENDS),'services_started':False,'network_used':False,'execution_ready':False,
          'next_command':['python3','-B',str(prefix/'runtime/integration/laf_bootstrap.py'),'doctor','--prefix',str(prefix)]}
+ if single_summary is not None:result['scheduler_selection']=single_summary
  if planned is not None:result['router_setup']=planned[2]
  if dry_run:return result
  old_umask=os.umask(0o077);identity=None;parent_fd=None;owned_fd=None;tree=None
@@ -351,7 +365,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
                     'runtime/private_codex/.runtime/main/logs','receipts','workspace'):
    make_directory(tree,directory)
   policy=selection
-  for path,value in ((project/'config/policy.json',policy),(runtime/'unconfigured-backends.json',{'schema':1,'unconfigured':list(BACKENDS)}),(prefix/'plugin.json',config)):
+  for path,value in ((project/'config/policy.json',policy),(runtime/'unconfigured-backends.json',initial_state),(prefix/'plugin.json',config)):
    write_file(tree,path.relative_to(prefix),(json.dumps(value,indent=2)+'\n').encode())
   write_file(tree,'launcher.py',launcher)
   if planned is not None:
@@ -763,11 +777,13 @@ def daemon_command(prefix):
  command=[value['sdk_python'],'-B',str(prefix/'runtime/private_codex/src/runner.py'),'--runtime',value['runtime']]
  if state.get('codex') is not None:command+=['--codex',state['codex']['binary'],'--allow-codex-pipeline']
  command+=['daemon']
+ binding=state.get('scheduler')
+ resources=binding is not None and 'profile' not in binding
  return {'status':'command_only','services_started':False,'command':command,
          'requires':'Existing normal host, namespace/cgroup/user-bus/resource admission; no bypass or automatic start',
-         'ordinary_maximum_sessions_unchanged':state.get('scheduler') is None,
-         'scheduler_admission_mode':'resources' if state.get('scheduler') is not None else 'legacy',
-         'pipeline_concurrency':state['codex']['policy']['concurrency'] if state.get('codex') and state.get('scheduler') is None else None,
+         'ordinary_maximum_sessions_unchanged':binding is None,
+         'scheduler_admission_mode':'resources' if resources else 'legacy',
+         'pipeline_concurrency':state['codex']['policy']['concurrency'] if state.get('codex') and not resources else None,
          'pipeline_policy_schema':state['codex']['policy']['schema'] if state.get('codex') else None}
 
 
@@ -851,6 +867,7 @@ def main(argv=None):
  parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-mailbox','configure-codex','configure-resource-policy','snapshot-codex','daemon-command'))
  parser.add_argument('--prefix',type=Path,required=True);parser.add_argument('--sdk-python',type=Path)
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
+ parser.add_argument('--single-ordinary-slot',action='store_true',help='Select one ordinary slot at NEW prefix preparation; retain all stock resource limits')
  parser.add_argument('--router-setup',type=Path,help='Owner descriptor for a new normal GPU+CPU Router plan; never starts')
  parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
@@ -865,11 +882,13 @@ def main(argv=None):
   allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
            'configure-mailbox':{'task_id','request_id','request_sha256'},
            'configure-codex':{'native','sha256','workspace','model','policy_file','policy_sha256','code_mode_host','code_mode_host_sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256','code_mode_host_source','code_mode_host_sha256'},'daemon-command':set()}
-  if selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run:raise BootstrapError('Options do not match the explicit action')
+  if (selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run
+      or args.single_ordinary_slot and args.action!='prepare'):
+   raise BootstrapError('Options do not match the explicit action')
   required={'configure-router':{'socket','model'},'configure-mailbox':{'task_id','request_id','request_sha256'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
   if required.get(args.action,set())-selected:raise BootstrapError('Explicit operator inputs are missing')
   if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run,
-                  router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256)
+                  router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256,single_ordinary_slot=args.single_ordinary_slot)
   elif args.action=='doctor':result=doctor(args.prefix)
   elif args.action=='admission':result=admission(args.prefix)
   elif args.action=='activate-config':result=activate_config(args.prefix,config=args.config,dry_run=args.dry_run)
