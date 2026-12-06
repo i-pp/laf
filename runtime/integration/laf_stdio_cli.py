@@ -26,6 +26,7 @@ helper flags remain opt-in; Router5 has its own explicit owner-only configuratio
 """
 # Modified 2026-11-13: explicit NEW-prefix bootstrap/deny-all setup; legacy behavior retained.
 # Modified 2026-11-21: enforce the supported SDK interpreter before loading the runtime.
+# Modified 2026-12-05: load only the fixed mailbox and bounded Codex binding for the first roundtrip.
 import argparse,importlib.metadata,os,sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,12 +62,19 @@ def main(argv=None):
   parser.add_argument('--allow-'+flag,action='store_true',help=help)
  parser.add_argument('--laf-router-unconfigured',action='store_true',help='Explicit deny-all Router state; schemas remain visible, no endpoint or receipts are opened')
  parser.add_argument('--laf-bootstrap-bindings',action='store_true',help='Read one explicit anchored bootstrap binding snapshot; no endpoint discovery or fallback')
+ parser.add_argument('--first-roundtrip',action='store_true',help='Use the prepared fixed mailbox and staged Codex calls only')
  parser.add_argument('--laf-router-socket',type=Path)
  parser.add_argument('--laf-router-state',type=Path)
  parser.add_argument('--laf-router-model',action='append',default=None,help='Explicit allowed model ID; repeat for multiple IDs; no default or discovery-based enablement')
  try:args=parser.parse_args(argv)
  except UsageError:
   print('Invalid LAF stdio startup options; use --help. No runtime was opened.',file=sys.stderr);return 1
+ if args.first_roundtrip and any((
+     args.allow_writes, args.allow_chat_mailbox, args.allow_mailbox_grants,
+     args.allow_codex_pipeline, args.allow_experiments, args.allow_laf_router,
+     args.laf_router_unconfigured, args.laf_bootstrap_bindings,
+     args.laf_router_socket, args.laf_router_state, args.laf_router_model)):
+  print('Select the first-roundtrip profile on its own. No runtime was opened.',file=sys.stderr);return 1
  if (args.allow_mailbox_grants and not args.allow_chat_mailbox) or (args.allow_laf_router and not (args.laf_router_unconfigured or args.laf_bootstrap_bindings) and (args.laf_router_socket is None or args.laf_router_state is None or not args.laf_router_model)) or ((not args.allow_laf_router or args.laf_router_unconfigured or args.laf_bootstrap_bindings) and any(x is not None for x in (args.laf_router_socket,args.laf_router_state,args.laf_router_model))) or ((args.laf_router_unconfigured or args.laf_bootstrap_bindings) and not args.allow_laf_router) or (args.laf_bootstrap_bindings and args.laf_router_unconfigured):
   print('Incomplete LAF stdio opt-in configuration; use --help. No runtime was opened.',file=sys.stderr);return 1
  try:version=importlib.metadata.version('mcp')
@@ -78,7 +86,21 @@ def main(argv=None):
   parts=_components();anchor=parts.resolve_project_root(args.runtime_project_root);runtime=parts.runtime_path(args.runtime,project_root=anchor)
   pipeline=parts.pipeline(runtime) if args.allow_codex_pipeline else None
   binding_options={}
-  if args.laf_bootstrap_bindings:
+  if args.first_roundtrip:
+   from backend_state import BACKENDS, SINGLE_ORDINARY_PROFILE, bootstrap_paths, load_state, state_sha256
+   _,project=bootstrap_paths(runtime)
+   state,raw=load_state(runtime)
+   if (project!=anchor or state is None or state['schema']!=2
+       or set(BACKENDS)-set(state['unconfigured'])!={'mailbox','codex_pipeline'}
+       or (state.get('scheduler') or {}).get('profile')!=SINGLE_ORDINARY_PROFILE):
+    raise ValueError('Prepared first-roundtrip bindings required')
+   policy=state['codex']['policy']
+   if policy['schema']!=1 or policy['max_threads']!=1 or policy['max_tasks']!=1 or len(policy['models'])!=1:
+    raise ValueError('A single Codex thread and task must be selected')
+   binding_options={'backend_state_sha256':state_sha256(raw),'first_roundtrip':True}
+   pipeline=parts.pipeline(runtime)
+   app=None
+  elif args.laf_bootstrap_bindings:
    from backend_state import load_state,state_sha256,bootstrap_paths
    bootstrap_paths(runtime);state,raw=load_state(runtime)
    if state is None:raise ValueError('Explicit bootstrap binding state required')
@@ -102,7 +124,11 @@ def main(argv=None):
   # Ownership transfers to the reviewed constructor, including its failure
   # cleanup; lifecycle owns later draining. Never perform a second12s drain or
   # close receipt handles behind an admitted worker after lifecycle returns.
-  adapter=parts.adapter(runtime,router_app=app,allow_writes=args.allow_writes,allow_chat_mailbox=args.allow_chat_mailbox,allow_mailbox_grants=args.allow_mailbox_grants,allow_codex_pipeline=args.allow_codex_pipeline,pipeline=pipeline,allow_experiments=args.allow_experiments,runtime_project_root=anchor,**binding_options)
+  adapter=parts.adapter(runtime,router_app=app,allow_writes=args.allow_writes,
+    allow_chat_mailbox=args.allow_chat_mailbox or args.first_roundtrip,
+    allow_mailbox_grants=args.allow_mailbox_grants,
+    allow_codex_pipeline=args.allow_codex_pipeline or args.first_roundtrip,pipeline=pipeline,
+    allow_experiments=args.allow_experiments,runtime_project_root=anchor,**binding_options)
   return parts.serve(adapter)
  except BaseException:
   print('LAF stdio startup/lifecycle unavailable; reconcile known attempts before retry. No provider lifecycle repair was attempted.',file=sys.stderr);return 1

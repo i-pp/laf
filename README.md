@@ -38,6 +38,8 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 <!-- Modified 2026-11-22: identify third-party clients and distinguish local and private-workspace setup. -->
 
+<!-- Modified 2026-12-05: link the existing-owner first-roundtrip procedure. -->
+
 # Local AI Fabric
 
 **Your hardware. Your models. Your AI.**
@@ -123,6 +125,8 @@ The SDK installer supports CPython 3.12 and 3.14 on Linux x86-64.
 For a fresh host, [verify the online SDK installation and private runtime](docs/codex-install.md#verify-a-fresh-online-install)
 before setting up a client or a backend.
 
+- [First roundtrips on an existing owner host](docs/first-roundtrip.md):
+  prepare a single launcher config for one Codex request and one mailbox question.
 - [Standalone local Codex plugin](docs/laf-codex-local-marketplace.md):
   build the local-only marketplace from this source tree and connect Codex to
   your own Router over a local Unix socket.

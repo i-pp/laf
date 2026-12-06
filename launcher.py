@@ -24,6 +24,7 @@
 
 """Local integrated MCP launcher; never installs, starts services or repairs guards."""
 # Modified 2026-11-13: explicit NEW-prefix bootstrap/deny-all setup; legacy behavior retained.
+# Modified 2026-12-05: select the restricted first-roundtrip stdio profile.
 import argparse
 import json
 import os
@@ -36,6 +37,7 @@ CAPABILITIES=('chat-mailbox','mailbox-grants','codex-pipeline','experiments')
 KEYS={'schema','profile','sdk_python','runtime','runtime_project_root','router_socket','receipt_directory','models','capabilities'}
 PATH_KEYS=('sdk_python','runtime','runtime_project_root','router_socket','receipt_directory')
 BOOTSTRAP_KEYS=KEYS|{'runtime_source_root'}
+FIRST_ROUNDTRIP_KEYS=BOOTSTRAP_KEYS-{'router_socket','receipt_directory','models','capabilities'}
 class ConfigError(ValueError):pass
 
 def decode(text):
@@ -67,13 +69,25 @@ def read_config(path):
  finally:os.close(fd)
 
 def arguments(value,root):
+ if isinstance(value,dict) and value.get('profile')=='first-roundtrip':
+  if type(value.get('schema')) is not int or value['schema']!=2 or set(value)!=FIRST_ROUNDTRIP_KEYS:
+   raise ConfigError('Explicit first-roundtrip schema2 configuration required')
+  for key in ('sdk_python','runtime','runtime_project_root','runtime_source_root'):
+   check_operator_path(value[key])
+  runtime_source=Path(value['runtime_source_root'])
+  project=Path(value['runtime_project_root'])
+  check_bootstrap_anchor(runtime_source,project,Path(value['runtime']))
+  if Path(value['runtime'])!=project/'.runtime/main':
+   raise ConfigError('The first roundtrip requires the prepared runtime')
+  return [value['sdk_python'],'-B',str(runtime_source/'integration/laf_stdio_cli.py'),
+          '--runtime',value['runtime'],'--runtime-project-root',str(project),'--first-roundtrip']
  if not isinstance(value,dict) or type(value.get('schema')) is not int or value.get('schema') not in (1,2) or set(value)!=(KEYS if value['schema']==1 else BOOTSTRAP_KEYS) or value.get('profile')!='integrated-32':
   raise ConfigError('Explicit integrated-32 configuration required')
  bootstrap=value['schema']==2
  for key in (*PATH_KEYS,*(('runtime_source_root',) if bootstrap else ())):
   text=value[key]
   if bootstrap and key=='router_socket' and text is None:continue
-  if not isinstance(text,str) or not text.startswith('/') or '\0' in text or len(text)>4096 or any(x in ('','..','.') for x in text.split('/')[1:]):raise ConfigError('Invalid absolute operator path')
+  check_operator_path(text)
  flags=value['capabilities']
  if not isinstance(flags,list) or len(flags)!=len(CAPABILITIES) or any(not isinstance(x,str) for x in flags) or set(flags)!=set(CAPABILITIES):raise ConfigError('All four supported capabilities must be explicitly selected; no fallback')
  models=value['models']
@@ -82,9 +96,7 @@ def arguments(value,root):
  runtime_source=root/'runtime'
  if bootstrap:
   runtime_source=Path(value['runtime_source_root'])
-  if (any(runtime_source.parts[i:i+2]==('plugins','cache') for i in range(len(runtime_source.parts)-1))
-      or Path(value['runtime_project_root'])!=runtime_source/'private_codex'
-      or not Path(value['runtime']).is_relative_to(runtime_source/'private_codex/.runtime')):raise ConfigError('Independent bootstrap runtime anchor required')
+  check_bootstrap_anchor(runtime_source,Path(value['runtime_project_root']),Path(value['runtime']))
  args=[value['sdk_python'],'-B',str(runtime_source/'integration/laf_stdio_cli.py'),'--runtime',value['runtime'],'--runtime-project-root',value['runtime_project_root']]
  args.extend('--allow-'+x for x in CAPABILITIES)
  if bootstrap:
@@ -94,6 +106,15 @@ def arguments(value,root):
   args.extend(['--allow-laf-router','--laf-router-socket',value['router_socket'],'--laf-router-state',value['receipt_directory']])
   for model in models:args.extend(['--laf-router-model',model])
  return args
+
+def check_operator_path(text):
+ if not isinstance(text,str) or not text.startswith('/') or '\0' in text or len(text)>4096 or any(x in ('','..','.') for x in text.split('/')[1:]):
+  raise ConfigError('Invalid absolute operator path')
+
+def check_bootstrap_anchor(source,project,runtime):
+ if (any(source.parts[i:i+2]==('plugins','cache') for i in range(len(source.parts)-1))
+     or project!=source/'private_codex' or not runtime.is_relative_to(project/'.runtime')):
+  raise ConfigError('Independent bootstrap runtime anchor required')
 
 def clean_environment():
  return {'PATH':'/usr/bin:/bin','HOME':str(Path.home()),'LANG':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'}
@@ -116,9 +137,10 @@ def main(argv=None):
  args=parser.parse_args(argv)
  try:
   root=Path(__file__).resolve().parent
-  command=arguments(read_config(args.config),root);check_entrypoint(command)
+  config=read_config(args.config)
+  command=arguments(config,root);check_entrypoint(command)
   if args.check:
-   print(json.dumps({'status':'configuration_checked','profile':'integrated-32','runtime_not_started':True,'sdk_version_checked':False,'service_or_account_acceptance':False}));return 0
+   print(json.dumps({'status':'configuration_checked','profile':config['profile'],'runtime_not_started':True,'sdk_version_checked':False,'service_or_account_acceptance':False}));return 0
   os.execve(command[0],command,clean_environment())
  except (OSError,ValueError,RuntimeError):
   print('LAF integrated startup unavailable. Check the private operator config and existing SDK/runtime. No installation, repair or fallback was attempted.',file=sys.stderr);return 1

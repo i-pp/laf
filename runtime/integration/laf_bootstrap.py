@@ -22,6 +22,7 @@
 # Modified 2026-11-15: report guarded host admission without starting a daemon.
 # Modified 2026-11-15: configure the existing owner-daemon metadata interface explicitly.
 # Modified 2026-11-16: copy and pin an explicitly selected native code-mode companion.
+# Modified 2026-12-05: prepare the two first-roundtrip bindings and launcher config together.
 """Prepare a NEW owner-only runtime prefix from source. Never start or install."""
 import argparse
 import ast
@@ -47,6 +48,7 @@ TOP_CONFIG=('resource-limits.json','scheduler-config.json','verification-command
 NATIVE_LIMIT=512*1024**2
 OPERATOR_POLICY_LIMIT=16384
 PLUGIN_KEYS={'schema','profile','sdk_python','runtime','runtime_project_root','runtime_source_root','router_socket','receipt_directory','models','capabilities'}
+FIRST_ROUNDTRIP_KEYS=PLUGIN_KEYS-{'router_socket','receipt_directory','models','capabilities'}
 class BootstrapError(ValueError):pass
 
 class Parser(argparse.ArgumentParser):
@@ -314,9 +316,12 @@ def _router_setup(prefix, descriptor, sha256):
  return host,cfg,plan
 
 
-def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None,single_ordinary_slot=False):
+def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None,
+                   single_ordinary_slot=False,first_roundtrip=None):
  if sys.version_info<(3,12):raise BootstrapError('LAF requires Python 3.12 or later.')
  prefix=safe_path(prefix,new=True);sdk=sdk_reference(sdk_python)
+ if first_roundtrip is not None and (sdk is None or router_setup is not None):
+  raise BootstrapError('First-roundtrip preparation requires an existing SDK and excludes Router setup')
  if router_setup is None and router_setup_sha256 is not None:
   raise BootstrapError('Descriptor pin requires an explicit Router setup descriptor')
  planned=_router_setup(prefix,router_setup,router_setup_sha256) if router_setup is not None else None
@@ -329,7 +334,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  initial_state={'schema':1,'unconfigured':list(BACKENDS)}
  single_summary=None
  if type(single_ordinary_slot) is not bool:raise BootstrapError('Single ordinary slot selection must be explicit')
- if single_ordinary_slot:
+ if single_ordinary_slot or first_roundtrip is not None:
   from backend_state import SINGLE_ORDINARY_PROFILE,SINGLE_ORDINARY_FILES
   from scheduler import session_memory_envelope,single_ordinary_configuration
   raw={name:payload['private_codex/'+name] for name in SINGLE_ORDINARY_FILES}
@@ -343,10 +348,17 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  config={'schema':2,'profile':'integrated-32','sdk_python':sdk,'runtime':str(runtime),'runtime_project_root':str(project),
          'runtime_source_root':str(prefix/'runtime'),'router_socket':None,'receipt_directory':str(prefix/'receipts'),
          'models':[],'capabilities':list(CAPABILITIES)}
+ first_bindings=None
+ if first_roundtrip is not None:
+  first_bindings=_first_roundtrip_bindings(prefix,**first_roundtrip)
+  initial_state.update(first_bindings,unconfigured=[name for name in BACKENDS if name not in ('mailbox','codex_pipeline')])
+  config={key:value for key,value in config.items() if key in FIRST_ROUNDTRIP_KEYS}
+  config['profile']='first-roundtrip'
  result={'status':'planned' if dry_run else 'prepared','prefix':str(prefix),'config':str(prefix/'plugin.json'),
          'runtime':str(runtime),'project':str(project),'source_files':len(payload),'source_bytes':sum(map(len,payload.values())),
-         'unconfigured_backends':list(BACKENDS),'services_started':False,'network_used':False,'execution_ready':False,
+         'unconfigured_backends':initial_state['unconfigured'],'services_started':False,'network_used':False,'execution_ready':False,
          'next_command':['python3','-B',str(prefix/'runtime/integration/laf_bootstrap.py'),'doctor','--prefix',str(prefix)]}
+ if first_bindings is not None:result['profile']=config['profile']
  if single_summary is not None:result['scheduler_selection']=single_summary
  if planned is not None:result['router_setup']=planned[2]
  if dry_run:return result
@@ -364,6 +376,11 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
   for directory in ('runtime/private_codex/config','runtime/private_codex/.runtime','runtime/private_codex/.runtime/main',
                     'runtime/private_codex/.runtime/main/logs','receipts','workspace'):
    make_directory(tree,directory)
+  if first_bindings is not None:
+   from backend_state import validate_state
+   if _first_roundtrip_bindings(prefix,**first_roundtrip)!=first_bindings:
+    raise BootstrapError('Codex source changed before preparation completed')
+   validate_state(initial_state,runtime,len((json.dumps(initial_state,indent=2)+'\n').encode()))
   policy=selection
   for path,value in ((project/'config/policy.json',policy),(runtime/'unconfigured-backends.json',initial_state),(prefix/'plugin.json',config)):
    write_file(tree,path.relative_to(prefix),(json.dumps(value,indent=2)+'\n').encode())
@@ -409,11 +426,15 @@ def doctor(prefix):
  if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size>32768:
   raise BootstrapError('Private plugin configuration required')
  config=decode(path.read_bytes())
- if type(config) is not dict or set(config)!=PLUGIN_KEYS or type(config['schema']) is not int or config['schema']!=2 or config['profile']!='integrated-32':
+ if type(config) is not dict or type(config.get('schema')) is not int or config['schema']!=2:
   raise BootstrapError('Bootstrap schema2 configuration required')
+ profile=config.get('profile')
+ if not ((profile=='integrated-32' and set(config)==PLUGIN_KEYS and config['capabilities']==list(CAPABILITIES))
+         or (profile=='first-roundtrip' and set(config)==FIRST_ROUNDTRIP_KEYS and config['sdk_python'] is not None)):
+  raise BootstrapError('Explicit bootstrap launcher profile required')
  project=prefix/'runtime/private_codex';runtime=project/'.runtime/main'
- if (config['runtime_source_root']!=str(prefix/'runtime') or config['runtime_project_root']!=str(project) or config['runtime']!=str(runtime)
-     or config['capabilities']!=list(CAPABILITIES)):
+ if (config['runtime_source_root']!=str(prefix/'runtime') or config['runtime_project_root']!=str(project)
+     or config['runtime']!=str(runtime)):
   raise BootstrapError('Bootstrap runtime anchor/configuration mismatch')
  sys.path.insert(0,str(RUNTIME/'private_codex/src'))
  from runtime_scope import runtime_path
@@ -436,7 +457,7 @@ def doctor(prefix):
    policy(value)
  sdk={'status':'unconfigured','version_verified':False,'required_version':'1.30.0'}
  if config['sdk_python'] is not None:sdk_reference(config['sdk_python']);sdk['status']='interpreter_present'
- return {'status':'prepared','prefix':str(prefix),'profile':'integrated-32','sdk':sdk,
+ return {'status':'prepared','prefix':str(prefix),'profile':profile,'sdk':sdk,
          'policy':bundle.metadata(),'unconfigured_backends':[x for x in BACKENDS if x in unconfigured],
          'services_started':False,'services_probed':False,'network_used':False,'execution_ready':False,
          'bindings':{name:('configured_not_probed' if operator_state is not None and operator_state.get(name) is not None else 'unconfigured') for name in ('router','codex','orchestrator','scheduler','mailbox')},
@@ -626,10 +647,8 @@ def configure_resource_policy(prefix,*,policy_file,policy_sha256,dry_run=False):
 def configure_codex(prefix,*,binary,binary_sha256,workspace=None,models=None,
                     policy_file=None,policy_sha256=None,code_mode_host=None,code_mode_host_sha256=None,dry_run=False):
  _operator_imports()
- from backend_state import file_identity
- from codex_host import binary_snapshot,native_companion_snapshot
  from codex_pipeline import validate_policy
- prefix=Path(prefix);path=Path(binary)
+ prefix=Path(prefix)
  imported=policy_file is not None or policy_sha256 is not None
  if imported:
   if policy_file is None or policy_sha256 is None or workspace is not None or models is not None:
@@ -638,26 +657,50 @@ def configure_codex(prefix,*,binary,binary_sha256,workspace=None,models=None,
   if workspace is None or models is None:raise BootstrapError('Explicit canary workspace and models required')
   workspace=Path(workspace)
   if workspace!=prefix/'workspace':raise BootstrapError('Explicit dedicated prefix/workspace required')
+ canary=None if imported else validate_policy(_canary_policy(workspace,models))
+ def binding():
+  policy,source=read_operator_policy(policy_file,policy_sha256) if imported else (canary,None)
+  value=_codex_native_binding(binary,binary_sha256,code_mode_host,code_mode_host_sha256)
+  value['policy']=policy
+  if source is not None:value['policy_source']=source
+  return value
+ return _binding_change(prefix,'codex_pipeline','codex',binding,dry_run=dry_run)
+
+
+def _canary_policy(workspace,models):
+ return {'schema':1,'workspaces':{'default':str(workspace)},'models':models,
+         'max_threads':4,'max_tasks':16,'concurrency':1,'timeout_seconds':120}
+
+
+def _codex_native_binding(binary,binary_sha256,code_mode_host,code_mode_host_sha256):
+ from backend_state import file_identity
+ from codex_host import binary_snapshot,native_companion_snapshot
+ path=Path(binary)
  if type(binary_sha256) is not str or not re.fullmatch('[a-f0-9]{64}',binary_sha256):raise BootstrapError('Expected native SHA256 required')
  if (code_mode_host is None)!=(code_mode_host_sha256 is None):raise BootstrapError('Explicit code-mode host and SHA256 required together')
  if code_mode_host is not None and (Path(code_mode_host)!=path.with_name('codex-code-mode-host') or type(code_mode_host_sha256) is not str or not re.fullmatch('[a-f0-9]{64}',code_mode_host_sha256)):
   raise BootstrapError('Explicit sibling code-mode host and SHA256 required')
- canary=None if imported else validate_policy({'schema':1,'workspaces':{'default':str(workspace)},'models':models,
-                         'max_threads':4,'max_tasks':16,'concurrency':1,'timeout_seconds':120})
- def binding():
-  policy,source=read_operator_policy(policy_file,policy_sha256) if imported else (canary,None)
-  info=path.lstat()
-  if not 4<=info.st_size<=NATIVE_LIMIT:raise BootstrapError('Native binary exceeds the explicit bound')
-  before=file_identity(info);binary_snapshot(str(path),binary_sha256)
-  if file_identity(path.lstat())!=before:raise BootstrapError('Native binary changed during validation')
-  companion=None
-  if code_mode_host is not None:
-   helper=Path(code_mode_host);companion={'binary':str(helper),'binary_sha256':code_mode_host_sha256,'binary_identity':file_identity(helper.lstat())}
-  native_companion_snapshot(str(path),companion)
-  value={'binary':str(path),'binary_sha256':binary_sha256,'binary_identity':before,'policy':policy,'code_mode_host':companion}
-  if source is not None:value['policy_source']=source
-  return value
- return _binding_change(prefix,'codex_pipeline','codex',binding,dry_run=dry_run)
+ info=path.lstat()
+ if not 4<=info.st_size<=NATIVE_LIMIT:raise BootstrapError('Native binary exceeds the explicit bound')
+ before=file_identity(info);binary_snapshot(str(path),binary_sha256)
+ if file_identity(path.lstat())!=before:raise BootstrapError('Native binary changed during validation')
+ companion=None
+ if code_mode_host is not None:
+  helper=Path(code_mode_host)
+  companion={'binary':str(helper),'binary_sha256':code_mode_host_sha256,'binary_identity':file_identity(helper.lstat())}
+ native_companion_snapshot(str(path),companion)
+ return {'binary':str(path),'binary_sha256':binary_sha256,'binary_identity':before,'code_mode_host':companion}
+
+
+def _first_roundtrip_bindings(prefix,*,binary,binary_sha256,models,code_mode_host,code_mode_host_sha256,slot):
+ from chat_mailbox import TOOLS,validate_arguments
+ from codex_pipeline import opaque
+ validate_arguments(TOOLS[1],slot)
+ if type(models) is not list or len(models)!=1 or not opaque(models[0]):
+  raise BootstrapError('Select one explicit Codex model for the first roundtrip')
+ codex=_codex_native_binding(binary,binary_sha256,code_mode_host,code_mode_host_sha256)
+ codex['policy']=dict(_canary_policy(prefix/'workspace',models),max_threads=1,max_tasks=1)
+ return {'codex':codex,'mailbox':slot}
 
 def _stream_digest(fd):
  os.lseek(fd,0,os.SEEK_SET);digest=hashlib.sha256();size=0
@@ -868,6 +911,7 @@ def main(argv=None):
  parser.add_argument('--prefix',type=Path,required=True);parser.add_argument('--sdk-python',type=Path)
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
  parser.add_argument('--single-ordinary-slot',action='store_true',help='Select one ordinary slot at NEW prefix preparation; retain all stock resource limits')
+ parser.add_argument('--first-roundtrip',action='store_true',help='Prepare one stdio launcher config using the approved Codex and mailbox inputs')
  parser.add_argument('--router-setup',type=Path,help='Owner descriptor for a new normal GPU+CPU Router plan; never starts')
  parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
@@ -882,13 +926,23 @@ def main(argv=None):
   allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
            'configure-mailbox':{'task_id','request_id','request_sha256'},
            'configure-codex':{'native','sha256','workspace','model','policy_file','policy_sha256','code_mode_host','code_mode_host_sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256','code_mode_host_source','code_mode_host_sha256'},'daemon-command':set()}
+  first_roundtrip=None
+  if args.first_roundtrip:
+   required_first={'sdk_python','native','sha256','model','task_id','request_id','request_sha256'}
+   if args.action!='prepare' or required_first-selected:
+    raise BootstrapError('First-roundtrip preparation requires explicit Codex and mailbox inputs')
+   allowed['prepare']=required_first|{'code_mode_host','code_mode_host_sha256'}
+   first_roundtrip={'binary':args.native,'binary_sha256':args.sha256,'models':args.model,
+                    'code_mode_host':args.code_mode_host,'code_mode_host_sha256':args.code_mode_host_sha256,
+                    'slot':{'task_id':args.task_id,'request_id':args.request_id,'request_sha256':args.request_sha256}}
   if (selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run
       or args.single_ordinary_slot and args.action!='prepare'):
    raise BootstrapError('Options do not match the explicit action')
   required={'configure-router':{'socket','model'},'configure-mailbox':{'task_id','request_id','request_sha256'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
   if required.get(args.action,set())-selected:raise BootstrapError('Explicit operator inputs are missing')
   if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run,
-                  router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256,single_ordinary_slot=args.single_ordinary_slot)
+                  router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256,
+                  single_ordinary_slot=args.single_ordinary_slot,first_roundtrip=first_roundtrip)
   elif args.action=='doctor':result=doctor(args.prefix)
   elif args.action=='admission':result=admission(args.prefix)
   elif args.action=='activate-config':result=activate_config(args.prefix,config=args.config,dry_run=args.dry_run)
