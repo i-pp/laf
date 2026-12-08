@@ -26,6 +26,7 @@
 # Modified 2026-11-21: require model onboarding and workspace packaging regressions.
 # Modified 2026-11-21: include the Python support floor regression.
 # Modified 2026-11-24: account for three admission contention regressions.
+# Modified 2026-12-05: exercise the new profile through its isolated launcher.
 
 """Strict supplemental source checks with independent result/inventory refusal guards."""
 import json,sys,unittest
@@ -56,6 +57,7 @@ def main():
   codex_selection=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_codex_selection_boundary','test_codex_catalog_effort']),82,runner)
   bootstrap=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap'),39,runner)
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_bindings'),48,runner)
+  first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),4,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
   history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),36,runner)
   provider=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_feedback'),62,runner)
@@ -64,7 +66,7 @@ def main():
   production=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_production_policy'),36,runner)
   combined=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_combined_setup_resources'),12,runner)
  except ValueError as exc:print(json.dumps({'status':'failed','reason':str(exc)}));return 1
- print(json.dumps({'status':'passed','gate_oracles':gates,'source_cases':source,'codex_selection_cases':codex_selection,'bootstrap_cases':bootstrap,'binding_cases':bindings,'provider_feedback_cases':provider,'ordinary_feedback_cases':ordinary,'provider_history_cases':history,'test_isolation_cases':isolation,'resource_selector_cases':selector,'production_policy_cases':production,'combined_setup_cases':combined,'bootstrap_scope':'source/tempfiles/fake native and peer; bounded stdlib copied doctor/config CLI children; no SDK/native/socket/service/model','scope':'pure gates/source/fake Codex peer and owner HTTP handler/fake controller; no SDK child or service'}));return 0
+ print(json.dumps({'status':'passed','gate_oracles':gates,'source_cases':source,'codex_selection_cases':codex_selection,'bootstrap_cases':bootstrap,'binding_cases':bindings,'first_roundtrip_cases':first_roundtrip,'provider_feedback_cases':provider,'ordinary_feedback_cases':ordinary,'provider_history_cases':history,'test_isolation_cases':isolation,'resource_selector_cases':selector,'production_policy_cases':production,'combined_setup_cases':combined,'bootstrap_scope':'source/tempfiles/fake native and peer; bounded stdlib copied doctor/config CLI children; no SDK/native/socket/service/model','scope':'source checks and isolated stdio/Unix-socket fixtures; fake Codex peer, SDK metadata, owner HTTP handler and controller; no real backend or service'}));return 0
 if __name__ == '__main__':
     from source_test_isolation import entrypoint
     raise SystemExit(entrypoint('integrated', main))

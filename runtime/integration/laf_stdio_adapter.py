@@ -19,6 +19,7 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Scope: this newly authored file only; imported private source is not relicensed.
+# Modified 2026-12-05: restrict discovery and dispatch for the first-roundtrip profile.
 """Preserve the existing stdio Adapter protocol and legacy dispatcher; add5.
 
 This is an adapter foundation only. A bounded concurrent stdio transport must
@@ -30,6 +31,13 @@ import threading
 import time
 from legacy_tool_adapter import Adapter as LegacyAdapter, SERVER_INFO
 from laf_shared_tools import CompositeSharedTools, DrainGate
+
+FIRST_ROUNDTRIP_TOOLS = frozenset({
+    'chat_mailbox_register_request', 'chat_mailbox_get_request',
+    'chat_mailbox_save_answer', 'chat_mailbox_get_answer',
+    'codex_models_list', 'codex_thread_start', 'codex_chat_store',
+    'codex_chat_queue', 'codex_task_get',
+})
 
 class _LegacyDispatch:
     def __init__(self, owner):
@@ -43,13 +51,15 @@ class _LegacyDispatch:
             return LegacyAdapter.call_tool(self.owner,name,arguments,rpc_id)
 
 class StdioRouterAdapter(LegacyAdapter):
-    def __init__(self,root,*,router_app,**legacy_options):
+    def __init__(self,root,*,router_app,first_roundtrip=False,**legacy_options):
         self._request_gate=DrainGate()
         self._legacy_lock=threading.RLock()
         self._audit_lock=threading.RLock()
         self._protocol_lock=threading.RLock()
         try:
             super().__init__(root,_bootstrap_stdio=True,**legacy_options)
+            if first_roundtrip:
+                self.tools = [tool for tool in self.tools if tool['name'] in FIRST_ROUNDTRIP_TOOLS]
             self.legacy_tools=copy.deepcopy(self.tools)
             self.shared=CompositeSharedTools(_LegacyDispatch(self),router_app,
                                               server_info=SERVER_INFO)
