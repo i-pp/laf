@@ -27,6 +27,7 @@
 # Modified 2026-11-21: include the Python support floor regression.
 # Modified 2026-11-24: account for three admission contention regressions.
 # Modified 2026-12-05: exercise the new profile through its isolated launcher.
+# Modified 2026-12-11: require the three-binding integrated launcher witness.
 
 """Strict supplemental source checks with independent result/inventory refusal guards."""
 import json,sys,unittest
@@ -57,7 +58,7 @@ def main():
   codex_selection=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_codex_selection_boundary','test_codex_catalog_effort']),82,runner)
   bootstrap=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap'),39,runner)
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_bindings'),48,runner)
-  first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),4,runner)
+  first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),5,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
   history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),36,runner)
   provider=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_feedback'),62,runner)
