@@ -18,15 +18,18 @@
 # This header is a summary, not a separate license or an amendment to KOL-v1. See the accompanying LICENSE file.
 #
 # Added 2026-12-05: exercise the first-roundtrip launcher in source isolation.
-"""Real stdio and Unix control socket; synthetic SDK metadata and native peer."""
+# Modified 2026-12-11: verify all three bindings through the existing integrated launcher.
+"""Real stdio and Unix sockets; synthetic SDK metadata, Router and native peer."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 import hashlib
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
 import select
 import selectors
+from socketserver import UnixStreamServer
 import subprocess
 import sys
 import tempfile
@@ -45,6 +48,9 @@ from test_codex_catalog_effort import FakeOwned, Peer
 
 QUESTION = 'Synthetic question for the already open ChatGPT session'
 ANSWER = 'Synthetic ChatGPT reply'
+ROUTER_MODEL = 'synthetic-router'
+ROUTER_JOB = 'a' * 32
+ROUTER_REPLY = 'Synthetic local Router reply'
 SLOT = {
     'task_id': '10000000-0000-4000-8000-000000000001',
     'request_id': '10000000-0000-4000-8000-000000000002',
@@ -210,20 +216,131 @@ class FirstRoundtrip(unittest.TestCase):
         self.assertFalse(list(self.runtime.glob('*.sqlite*')))
 
     def test_both_roundtrips_and_durable_replay_through_the_launcher(self):
-        self.prepare()
+        self.exercise_roundtrips()
+
+    def test_integrated_launcher_combines_all_three_bindings(self):
+        with self.router_socket() as (endpoint, calls):
+            self.prepare_integrated(endpoint)
+            self.assertEqual(calls, [])
+            self.exercise_roundtrips(router_calls=calls)
+
+    def prepare_integrated(self, endpoint):
+        prepared = self.output(self.boot + ['prepare', '--prefix', str(self.prefix),
+            '--sdk-python', str(self.sdk), '--single-ordinary-slot'])
+        self.assertFalse(prepared['services_started'])
+        original_config = self.config.read_bytes()
+        boot = [sys.executable, '-B', str(self.prefix / 'runtime/integration/laf_bootstrap.py')]
+        for action in (
+            ['configure-router', '--socket', str(endpoint), '--model', ROUTER_MODEL],
+            ['configure-codex', '--native', str(self.native), '--sha256', self.native_hash,
+             '--workspace', str(self.prefix / 'workspace'), '--model', 'offline-model'],
+            ['configure-mailbox', '--task-id', SLOT['task_id'], '--request-id', SLOT['request_id'],
+             '--request-sha256', SLOT['request_sha256']],
+        ):
+            command = boot + action + ['--prefix', str(self.prefix)]
+            before = self.marker.read_bytes()
+            self.assertEqual(self.output(command + ['--dry-run'])['status'], 'planned')
+            self.assertEqual(self.marker.read_bytes(), before)
+            applied = self.output(command)
+            self.assertEqual(applied['status'], 'configured')
+            for key in ('services_started', 'network_used', 'execution_ready'):
+                self.assertFalse(applied[key])
+        self.assertEqual(self.config.read_bytes(), original_config)
+        checked = self.output(boot + ['doctor', '--prefix', str(self.prefix)])
+        for binding in ('router', 'codex', 'mailbox'):
+            self.assertEqual(checked['bindings'][binding], 'configured_not_probed')
+        state = json.loads(self.marker.read_bytes())
+        self.assertEqual(set(state['unconfigured']), {'orchestrator', 'mailbox_grants', 'experiments'})
+        self.assertEqual(state['scheduler']['profile'], 'legacy-single')
+        self.assertEqual(state['codex']['policy']['concurrency'], 1)
+        self.assertEqual(self.output(self.launcher() + ['--check'])['profile'], 'integrated-32')
+
+    @contextmanager
+    def router_socket(self):
+        owner = self.parent / 'router'
+        owner.mkdir(mode=0o700)
+        path = owner / 'service.sock'
+        calls = []
+
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def log_message(self, _format, *args):
+                pass
+
+            def reply(self, status, payload):
+                body = json.dumps(payload).encode('utf-8')
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                calls.append((self.command, self.path, None))
+                if self.path == '/v1/models':
+                    self.reply(200, {'models': [ROUTER_MODEL, 'not-allowed'], 'context_limit': 8192,
+                                     'max_output_tokens': 1024, 'max_large_models_loaded': 1})
+                elif self.path == '/v1/jobs/' + ROUTER_JOB:
+                    self.reply(200, {'id': ROUTER_JOB, 'model': ROUTER_MODEL, 'status': 'completed',
+                                     'result': {'content': ROUTER_REPLY}})
+                else:
+                    self.reply(400, {'error': 'Unexpected fixture route'})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append((self.command, self.path, body))
+                if self.path == '/v1/jobs' and body['model'] == ROUTER_MODEL:
+                    self.reply(202, {'id': ROUTER_JOB, 'status': 'queued'})
+                else:
+                    self.reply(400, {'error': 'Unexpected fixture job'})
+
+        with UnixStreamServer(str(path), FixtureHandler) as server, ThreadPoolExecutor(max_workers=1) as worker:
+            path.chmod(0o600)
+            ready = worker.submit(server.serve_forever, poll_interval=0.02)
+            try:
+                yield path, calls
+            finally:
+                server.shutdown()
+                ready.result(timeout=4)
+
+    def check_integrated_catalog(self, catalog):
+        from types import SimpleNamespace
+
+        paths = [str(ROOT / 'runtime/integration'), str(ROOT / 'runtime/public_laf/mcp/src')]
+        with patch.object(sys, 'path', paths + sys.path):
+            from laf_acceptance import check_catalog
+            from laf_shared_tools import CompositeSharedTools
+            from legacy_tool_adapter import SERVER_INFO, tool_definitions
+
+        expected = CompositeSharedTools(SimpleNamespace(
+            tools=tool_definitions(chat_mailbox=True, codex_pipeline=True, experiments=True,
+                                   fixed_mailbox_discovery=True),
+            call_tool=lambda *args: None, audit=None), SimpleNamespace(call=lambda *args: None),
+            server_info=SERVER_INFO).tools
+        check_catalog(catalog['tools'], expected, '0.1.0', catalog.get('nextCursor'))
+
+    def exercise_roundtrips(self, *, router_calls=None):
+        if router_calls is None:
+            self.prepare()
         peer = Peer(str(self.prefix / 'workspace'))
         with patch.object(HostGateway, 'require_host'), closing(HostGateway(
             self.runtime, str(self.native), self.project, lambda: False,
             transport_factory=lambda _: FakeOwned(peer),
         )) as gateway:
             with self.owner_socket(gateway) as endpoint, self.frontend() as chat, self.frontend() as codex:
-                catalog = chat('tools/list')['result']['tools']
-                self.assertEqual({tool['name'] for tool in catalog}, {
-                    'chat_mailbox_register_request', 'chat_mailbox_get_request',
-                    'chat_mailbox_save_answer', 'chat_mailbox_get_answer', 'codex_models_list',
-                    'codex_thread_start', 'codex_chat_store', 'codex_chat_queue', 'codex_task_get',
-                })
-                selected = next(tool for tool in catalog if tool['name'] == 'chat_mailbox_get_request')
+                catalog = chat('tools/list')['result']
+                if router_calls is None:
+                    self.assertEqual({tool['name'] for tool in catalog['tools']}, {
+                        'chat_mailbox_register_request', 'chat_mailbox_get_request',
+                        'chat_mailbox_save_answer', 'chat_mailbox_get_answer', 'codex_models_list',
+                        'codex_thread_start', 'codex_chat_store', 'codex_chat_queue', 'codex_task_get',
+                    })
+                else:
+                    self.check_integrated_catalog(catalog)
+                    self.assertEqual(catalog, codex('tools/list')['result'])
+                    observed = self.call(chat, 'laf_router_models')['result']['structuredContent']
+                    self.assertEqual(observed['models'], [ROUTER_MODEL])
+                    self.assertTrue(observed['explicit_model_required'])
+                    self.assertEqual(router_calls, [('GET', '/v1/models', None)])
+                selected = next(tool for tool in catalog['tools'] if tool['name'] == 'chat_mailbox_get_request')
                 self.assertEqual(selected['inputSchema']['properties']['selector']['enum'], ['registered'])
 
                 # A non-private socket is refused before a provider call.
@@ -266,10 +383,11 @@ class FirstRoundtrip(unittest.TestCase):
                 remote['status'] = {'type': 'idle'}
                 completed = self.data(chat, 'codex_task_get', task_id=task['id'])
                 self.assertEqual((completed['state'], completed['answer']), ('COMPLETED', 'Synthetic Codex reply'))
-                self.assertEqual(self.data(chat, 'codex_thread_start', **dict(start, request_key='other-thread'))['code'],
-                                 'THREAD_CAPACITY')
-                self.assertEqual(self.data(chat, 'codex_chat_store', **dict(stored, request_key='other-task'))['code'],
-                                 'TASK_CAPACITY')
+                if router_calls is None:
+                    self.assertEqual(self.data(chat, 'codex_thread_start', **dict(start, request_key='other-thread'))['code'],
+                                     'THREAD_CAPACITY')
+                    self.assertEqual(self.data(chat, 'codex_chat_store', **dict(stored, request_key='other-task'))['code'],
+                                     'TASK_CAPACITY')
 
                 empty = self.data(chat, 'chat_mailbox_get_request', **SELECTOR)
                 self.assertEqual(empty['status'], 'NOT_FOUND')
@@ -287,6 +405,16 @@ class FirstRoundtrip(unittest.TestCase):
                 self.assertEqual(hidden['status'], 'ANSWERED')
                 self.assertFalse(set(hidden) & (set(SLOT) | {'answer', 'request'}))
 
+                if router_calls is not None:
+                    submission = {'attempt_id': 'b' * 32, 'model': ROUTER_MODEL,
+                                  'messages': [{'role': 'user', 'content': 'Synthetic Router request'}],
+                                  'max_tokens': 8, 'timeout_seconds': 5}
+                    admitted = self.call(chat, 'laf_router_submit_job', **submission)['result']['structuredContent']
+                    self.assertEqual(admitted['outcome'], 'ADMITTED')
+                    completed = self.call(codex, 'laf_router_get_job',
+                                          handle=admitted['handle'])['result']['structuredContent']
+                    self.assertEqual(completed['content'], ROUTER_REPLY)
+                    self.assertEqual(completed['status'], 'completed')
                 with self.frontend() as reopened:
                     self.assertEqual(self.data(reopened, 'codex_thread_start', **start)['thread_id'], thread['thread_id'])
                     self.assertEqual(self.data(reopened, 'codex_chat_store', **stored)['id'], task['id'])
@@ -294,6 +422,13 @@ class FirstRoundtrip(unittest.TestCase):
                     self.assertTrue(self.data(reopened, 'chat_mailbox_register_request', **registered)['duplicate'])
                     self.assertTrue(self.data(reopened, 'chat_mailbox_save_answer', **answered)['duplicate'])
                     self.assertEqual(self.data(reopened, 'chat_mailbox_get_answer', **SLOT)['answer'], ANSWER)
+                    if router_calls is not None:
+                        duplicate = self.call(reopened, 'laf_router_submit_job',
+                                              **submission)['result']['structuredContent']
+                        self.assertTrue(duplicate['resumed_existing_attempt'])
+                        self.assertEqual(duplicate['handle'], admitted['handle'])
+                        posts = [body for method, route, body in router_calls if method == 'POST']
+                        self.assertEqual(posts, [{k: v for k, v in submission.items() if k != 'attempt_id'}])
                 gateway.pump()
                 self.assertEqual(peer.count('thread/start'), 1)
                 self.assertEqual(peer.count('turn/start'), 1)

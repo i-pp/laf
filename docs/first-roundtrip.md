@@ -28,7 +28,8 @@ This procedure uses an installed LAF 0.1.0 source package, its pinned MCP SDK
 guarded Codex daemon uses its normal authorized account. To begin on a fresh
 host, complete the [install-only check](codex-install.md#verify-a-fresh-online-install)
 first. Before attempting a real ChatGPT roundtrip, satisfy the connection
-requirements below.
+requirements below. To verify the Router, Codex pipeline and mailbox with
+one 29-tool catalog, use the [separate integrated profile](installed-acceptance.md#prepare-one-integrated-profile-for-all-three-backends).
 
 ## Prepare the one launcher config
 
@@ -123,11 +124,12 @@ for the owner review of the active source and connection.
 ## Verify locally
 
 ```sh
-python3 -I -B scripts/source_test_isolation.py --suite focused --module test_first_roundtrip --expected-tests 4
+python3 -I -B scripts/source_test_isolation.py --suite focused --module test_first_roundtrip --expected-tests 5
 ```
 
 The isolated test runs the prepared launch command over stdio, including
 the real mailbox store and owner Unix control socket. It substitutes SDK
-version metadata and the native Codex peer. The test establishes local
-roundtrips, refusal and replay behavior. A real account and ordinary
+version metadata and the native Codex peer. The integrated test also uses
+a synthetic Router over a separate owner-only Unix socket. The tests establish
+local roundtrips, refusal and replay behavior. A real account and ordinary
 ChatGPT connection require the separate owner acceptance above.

@@ -35,6 +35,77 @@ normal guarded daemon and the operator's existing authorized account. Run the
 bootstrap admission check before attempting a new daemon. Retain ownership,
 isolation, resource and uncertainty guards.
 
+## Prepare one integrated profile for all three backends
+
+Added 2026-12-11. For one catalog with 29 tool contracts, use the normal
+integrated launcher, not `prepare --first-roundtrip` (which selects the
+separate nine-tool profile and does not permit a Router binding). Set
+`PREFIX` to a new owner-private prefix and gather the existing SDK
+interpreter, already-operated Router socket and exact Router model ID,
+approved native Codex binary and digest, one confirmed Codex model ID, and
+one approved non-secret mailbox slot. These are the explicit inputs in the
+[bootstrap](bootstrap.md) and [mailbox](backend-configuration.md#one-fixed-mailbox-slot-in-the-private-stdio-frontend)
+procedures. Router and Codex model IDs come from different catalogs.
+
+From the reviewed source package, run each command first with `--dry-run`,
+then without it once the inputs are verified:
+
+```sh
+python3 -B runtime/integration/laf_bootstrap.py prepare \
+  --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" --single-ordinary-slot
+BOOT="$PREFIX/runtime/integration/laf_bootstrap.py"
+python3 -B "$BOOT" configure-router --prefix "$PREFIX" \
+  --socket "$ROUTER_SOCKET" --model "$ROUTER_MODEL_ID"
+python3 -B "$BOOT" configure-codex --prefix "$PREFIX" \
+  --native "$NATIVE" --sha256 "$NATIVE_SHA256" \
+  --workspace "$PREFIX/workspace" --model "$CODEX_MODEL_ID"
+python3 -B "$BOOT" configure-mailbox --prefix "$PREFIX" \
+  --task-id "$TASK_ID" --request-id "$REQUEST_ID" --request-sha256 "$REQUEST_SHA256"
+```
+
+If the native Codex package requires its Code Mode companion, add both
+[companion flags](bootstrap.md#optional-existing-codex) to the Codex command.
+Finish configuring all three before the first daemon, frontend or receipt use.
+The standard launcher reads the same immutable `$PREFIX/plugin.json`
+throughout. The ordinary scheduler and the Codex pipeline each have
+concurrency one here; the canary pipeline still permits four stored thread
+records and sixteen task records. Mailbox grants, experiments and the
+ordinary orchestrator remain unconfigured in this setup. A tool may appear in
+the catalog without its backend being enabled.
+
+Run `python3 -B "$BOOT" doctor --prefix "$PREFIX"` and
+`python3 -B "$PREFIX/launcher.py" --config "$PREFIX/plugin.json" --check`.
+Confirm the three bindings are `configured_not_probed` and the historical
+profile label is `integrated-32`. Neither command probes or starts a model,
+daemon, account, or Tunnel. Verify [guarded daemon admission](bootstrap.md#atomic-configuration-and-explicit-daemon-launch)
+and use its documented owner launch separately before the Codex test.
+The new prefix does not change existing application settings or connections.
+Local stdio does not require Entra or LAF-issued OAuth; keep the native
+Codex account and any private connection's own authorization unchanged.
+
+Use the initialized launcher to check all 29 contracts, confirm Router
+readiness and both raw model allowlists, and make the three explicit checks
+below from the same prefix. Preserve request IDs and reconcile an incomplete
+operation before considering another submission.
+
+1. With the selected Router model, submit one approved bounded prompt and
+   read the owned job result.
+2. Using the selected Codex model and the advertised effort, store one task,
+   explicitly queue it, and read its completed result.
+3. From the sending client, register the fixed mailbox request; from the
+   open receiving client, get it using `{"selector":"registered"}` and save
+   the answer; then read that answer from the sending client. These are
+   explicit calls, not an automatic wake or callback.
+
+The local synthetic witness for these three bindings is included in
+`test_first_roundtrip`; it checks real stdio, local Unix sockets and durable
+reconciliation, not an actual account or the hosted connection. A managed
+client must negotiate on a fresh legacy stdio session before tool requests,
+or use the supported per-request transport metadata. A cached catalog does
+not initialize a fresh legacy process. If a managed client sends a legacy
+call before negotiation, stop and obtain a fresh compatible connection;
+do not remove the negotiation or authorization gates.
+
 ## Existing stdio Tunnel acceptance
 
 Modification notice (2026-11-15): an existing stdio Tunnel/control-plane route
