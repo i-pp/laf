@@ -39,8 +39,8 @@ owner authorization. Entra and OAuth are deferred.
    App and connection references in private evidence. If using the workspace
    ZIP, record its SHA-256 and package version (`0.0.1` at this baseline)
    alongside the server version (`0.1.0`). Use an isolated reference install
-   with independent configuration, sockets and state. Verify that no legacy
-   AceIS registration, alias or active execution path exists within LAF. In
+   with independent configuration, sockets and state. Verify the retirement
+   of legacy registrations, aliases and execution paths as required by #60. In
    fresh authorized ChatGPT and Codex sessions, confirm one LAF entry per
    client over the same connection, successful protocol negotiation, and the
    same 29 exact tool contracts with no

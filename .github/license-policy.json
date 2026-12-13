@@ -52,6 +52,7 @@
         "docs/resource-led-admission.md",
         "docs/source-preview.md",
         "docs/testing.md",
+        "docs/validation/laf-0.1.0-release-acceptance.md",
         "docs/validation/rolling-policy-lab.md",
         "inference/core_container/Dockerfile",
         "inference/core_container/build.py",
