@@ -1,12 +1,30 @@
 <!--
+KISS Open License Version 1.0 (KOL-v1)
+
 SPDX-FileCopyrightText: 2026 I-plusplus Inc.
 SPDX-License-Identifier: LicenseRef-KOL-v1
-See LICENSE for the complete KISS Open License v1.0 terms.
+
+Copyright remains with its respective holders; original copyright and attribution notices must be preserved.
+Contributors may add copyright notices for their own original modifications.
+Distributed modifications must be identified as required by Section 4(c) of KOL-v1.
+
+Use, modification, distribution, and incorporation into commercial or proprietary software are permitted
+without license fees or source disclosure, subject to all terms of the complete KOL-v1 license.
+
+Contributors grant the patent permissions stated in KOL-v1. Outputs are not covered merely because a
+KOL-licensed tool produced them; embedded licensed material remains subject to applicable license terms.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OR LIABILITY TO THE EXTENT PERMITTED BY APPLICABLE LAW.
+
+This header is a summary, not a separate license or an amendment to KOL-v1.
+All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
+
+Scope: This notice applies only to the project-authored metadata or documentation in this exact file. External material it describes retains its separate terms.
 -->
 
 # LAF 0.1.0 release acceptance for issue #61
 
-Development handoff for `laf-0.1.0-dev` at
+Added 2026-12-13. Development handoff for `laf-0.1.0-dev` at
 `fa80c5a55ef7c9ac4ed1f0fcb0a43c5dd1734ade`. Live actions below require separate
 owner authorization. Entra and OAuth are deferred.
 
