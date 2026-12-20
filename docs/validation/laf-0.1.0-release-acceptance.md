@@ -61,20 +61,50 @@ owner authorization. Entra and OAuth are deferred.
    of legacy registrations, aliases and execution paths as required by #60. In
    fresh authorized ChatGPT and Codex sessions, confirm one LAF entry per
    client over the same connection, successful protocol negotiation, and the
-   same 29 exact tool contracts with no
-   tool-list error, and a successful read-only `laf_router_status`. Compare
+   same 29 exact tool contracts with no tool-list error. Compare
    names, descriptions, input schemas and annotations to the checked binding.
    Verify `codex_models_list` and the `{"selector":"registered"}` alternative
    in the mailbox schema. Pause if freshness, candidate identity or the
-   imported schema is uncertain. [Managed connection procedure](../installed-acceptance.md#existing-stdio-tunnel-acceptance).
-2. **Exercise the same candidate.** After owner admission and a clear execution
-   state, verify one bounded Router job from ordinary ChatGPT and one from
-   Codex, each completed and read back by the originating client. Record the
-   explicit model selection and observed local model/provider for each receipt;
-   a catalog response or cloud fallback does not pass. Verify one explicitly
-   queued ChatGPT-to-Codex task through terminal result and executor release,
-   and one Codex-to-ChatGPT mailbox exchange through the registered selector and back
-   to Codex. Keep the same candidate and binding throughout. Record ownership,
+   imported schema is uncertain. The [standalone five-tool Router adapter](../laf-mcp.md)
+   and the [narrow nine-tool profile](../first-roundtrip.md) each have their
+   own acceptance scope. The integrated gate requires the 29 exact contracts.
+   [Managed connection procedure](../installed-acceptance.md#existing-stdio-tunnel-acceptance).
+2. **Exercise the same candidate.** After discovery, the selector-only
+   `chat_mailbox_get_request({"selector":"registered"})` read can be checked on
+   the existing owner-approved, nonshared connection without a mailbox write or
+   Codex dispatch. On the
+   [integrated stdio adapter](../../runtime/integration/laf_stdio_cli.py),
+   an explicitly unconfigured Router can still expose its tool contracts.
+   Its status returns `BACKEND_UNCONFIGURED` with `dispatch_started: false`.
+
+   For the selector read, verify that the actual response reached the
+   originating ordinary ChatGPT event. Tie the active serving stdio child and
+   its audit session to the reviewed artifact, prefix and binding. Match the
+   returned `call_id` to the unique ordered begin/end audit pair, including
+   selector, adapter-side RPC hash and result status. If ChatGPT does not
+   expose the result's `call_id`, require an authorized request-and-response
+   trace linking that ChatGPT event and delivery to the child's typed JSON-RPC
+   ID, including any relay ID translation, and correlate the child reply to
+   that audit pair. An adapter audit return alone leaves client delivery open.
+   If attribution or delivery cannot be observed, leave this read unverified.
+   A successful read covers only the selector step.
+   [Selector and audit implementation](../../runtime/private_codex/src/legacy_tool_adapter.py).
+
+   With the respective bindings and access verified, owner admission and a
+   clear execution state, both exchanges can precede Router readiness. Verify
+   one explicitly queued ChatGPT-to-Codex task through terminal result readback
+   in ordinary ChatGPT and executor release. Verify one Codex-to-ChatGPT mailbox
+   exchange through the registered selector, answer save in ChatGPT and answer
+   readback in Codex.
+
+   For integrated release acceptance, require a successful read-only
+   `laf_router_status` and verify one bounded Router job from ordinary ChatGPT
+   and one from Codex, each completed and read back by the originating client.
+   Record the explicit model selection and observed local model/provider for
+   each receipt. A catalog response or cloud fallback does not pass. Keep the
+   same candidate and binding across all integrated checks. If Router setup
+   requires a different binding or generation, verify the integrated gates on
+   that candidate using the existing owner procedures. Record ownership,
    original request keys and handles, terminal results and release evidence.
    Reconcile an uncertain call with its original identifiers before dispatching
    further work. [Integrated profile procedure](../installed-acceptance.md#prepare-one-integrated-profile-for-all-three-backends).
@@ -107,9 +137,9 @@ the existing Cloud App with the owner or support. OpenAI documents a
 the documented workspace control also depends on permission and a working
 connection. Do not infer that the Refresh control for a direct connection is
 available on a private plugin, or publish a plugin to get this control.
-Once the applicable path is verified and authorized, start with a fresh
-session and read-only catalog and Router status checks before any writes
-or runtime update.
+Once the applicable path is verified and authorized, start with fresh sessions
+and the read-only catalog checks before any writes or runtime update. Check
+Router readiness before Router jobs and before accepting the integrated release.
 
 ## Focused offline selection
 
