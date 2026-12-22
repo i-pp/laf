@@ -21,7 +21,7 @@ from concurrency import lease
 from control_socket import request
 # Modified 2026-12-02: native discovery validates observed operations, not versions.
 from codex_app_protocol import ProtocolClient, ProtocolUnknown, RpcError, StdioTransport
-from codex_pipeline import Pipeline, PipelineError, HELD, TERMINAL, TOOLS, validate_policy, validate_arguments
+from codex_pipeline import Pipeline, PipelineError, HELD, TERMINAL, TOOLS, validate_policy, validate_arguments, history_corroborates_status
 from isolation_guard import environment
 from transport import proc_identity
 
@@ -660,10 +660,10 @@ class HostGateway:
                         read_options = {'timeout': 1} if resource_gate is not None else {}
                         remote=self.rpc('thread/read',{'threadId':thread['remote_id'],'includeTurns':True}, **read_options)['thread']
                         expected={'COMPLETED':'completed','FAILED':'failed','CANCELLED':'interrupted'}
-                        observed={t.get('id'):t.get('status') for t in remote.get('turns',[])}
+                        observed={t.get('id'):t for t in remote.get('turns',[])}
                         if (remote.get('id')!=thread['remote_id'] or
                                 any(expected.get(t['state']) is None or
-                                    observed.get(t['remote_turn'])!=expected[t['state']] for t in turned)):
+                                    not history_corroborates_status(observed.get(t['remote_turn'], {}), expected[t['state']]) for t in turned)):
                             raise PipelineError('FIRST_TURN_HISTORY_UNCONFIRMED','UNKNOWN')
                         self.pipeline._mutate(lambda s:s['threads'][thread['id']].update(history_verified=True))
                         self.context_deadlines.pop(thread['id'],None)

@@ -87,6 +87,9 @@ class ResourceReadIntegration(unittest.TestCase):
         self.assertEqual(result['state'],'CANCELLED');self.f.gateway.resource_gate.reap()
         self.assertEqual(len(self.f.held()),2)
         self.blocked=False;self.f.gateway.resource_gate.reap()
+        self.assertEqual(len(self.f.held()),2);self.assert_once()
+        self.f.peer.threads[self.remote]['turns'][-1]['completedAt']=1010
+        self.f.gateway.resource_gate.reap()
         self.assertEqual(len(self.f.held()),1);self.assert_once()
 
     def test_changed_account_after_interleaved_completion_cannot_release_grant(self):

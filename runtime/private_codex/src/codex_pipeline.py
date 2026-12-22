@@ -51,6 +51,11 @@ def digest(value):
     return hashlib.sha256(packed(value).encode()).hexdigest()
 
 
+def history_corroborates_status(turn, status):
+    return (turn.get('status') == status and
+            (status != 'interrupted' or type(turn.get('completedAt')) is int))
+
+
 def opaque(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', value)
 
@@ -861,6 +866,8 @@ class Pipeline:
         mapping = {'completed': 'COMPLETED', 'failed': 'FAILED', 'interrupted': 'CANCELLED'}
         state = mapping.get(turn.get('status'))
         if not task.get('remote_turn') or turn.get('id')!=task['remote_turn']:return
+        if history and state == 'CANCELLED' and not history_corroborates_status(turn, 'interrupted'):
+            return
         if not state:
             if terminal_event and getattr(getattr(self,'resource_gate',None),'policy',{}).get('schema')==3:
                 from resource_admission import provider_restriction
@@ -905,7 +912,7 @@ class Pipeline:
                 # A lost turn/start acknowledgement cannot be inferred from list order.
                 if task['remote_turn'] is None: task['state'] = 'UNKNOWN'
                 flags = remote.get('status', {}).get('activeFlags', [])
-                if 'waitingOnApproval' in flags and task['state'] not in TERMINAL and task['state'] != 'WAITING_APPROVAL':
+                if 'waitingOnApproval' in flags and task['state'] not in TERMINAL and task['state'] != 'WAITING_APPROVAL' and not task.get('stop_sent'):
                     task['state'] = 'WAITING_APPROVAL'
                     self._event(s, 'approval_waiting', task['thread_id'], task_id, automatic_approval=False)
                 return self._view(task)
@@ -1016,7 +1023,7 @@ class Pipeline:
                         else:task['pending_provider_turn_overflow']=True
                     else:task['pending_turn']=compact
             elif method in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval'):
-                if task['remote_turn'] and params.get('turnId') == task['remote_turn'] and task['state'] != 'WAITING_APPROVAL':
+                if task['remote_turn'] and params.get('turnId') == task['remote_turn'] and task['state'] != 'WAITING_APPROVAL' and not task.get('stop_sent'):
                     task['state'] = 'WAITING_APPROVAL'
                     self._event(s, 'approval_waiting', thread['id'], task['id'], automatic_approval=False)
                 elif task['state'] == 'DISPATCHING' and task['remote_turn'] is None and opaque(params.get('turnId')):

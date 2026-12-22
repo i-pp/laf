@@ -60,7 +60,7 @@ def main():
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_bindings'),48,runner)
   first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),5,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
-  history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),36,runner)
+  history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),37,runner)
   provider=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_feedback'),62,runner)
   ordinary=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_ordinary_provider_feedback'),64,runner)
   selector=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_resource_policy'),28,runner)
