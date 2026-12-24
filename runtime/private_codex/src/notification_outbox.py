@@ -736,7 +736,7 @@ class NotificationOutbox:
                 or result.get('thread_id') != thread_id):
             return False
         from private_state import _private, _json
-        from codex_pipeline import LEDGER_BYTES, digest
+        from codex_pipeline import LEDGER_BYTES, digest, input_intent
         path = self.source_path
         if (any(parent.is_symlink() for parent in [path, *path.parents])
                 or path.parent.stat().st_uid != os.getuid()
@@ -770,9 +770,10 @@ class NotificationOutbox:
                 or state['threads'][thread_id].get('active_task') == task_id
                 or operation.get('kind') != 'input' or operation.get('status') != 'SUCCEEDED'):
             return False
-        intent = [thread_id, arguments['prompt'], arguments.get('model'), tool == 'codex_task_submit']
-        if arguments.get('reasoning_effort') is not None:
-            intent.append({'reasoning_effort': arguments['reasoning_effort']})
+        # Modified 2026-12-24: prove the same optional monitoring intent as store().
+        intent = input_intent(thread_id, arguments['prompt'], arguments.get('model'), tool == 'codex_task_submit',
+                              arguments.get('reasoning_effort'), arguments.get('report_progress', False),
+                              arguments.get('idle_timeout_seconds'))
         context, recorded = operation.get('context'), operation.get('result')
         keys = ('requested_reasoning_effort', 'reasoning_effort', 'reasoning_effort_source',
                 'selection_catalog_sha256')
@@ -784,7 +785,8 @@ class NotificationOutbox:
                 or context.get('selection_sha256') != selection or any(key not in task for key in keys)
                 or digest([task['model'], {key:task[key] for key in keys}]) != selection
                 or any(recorded.get(key) != task.get(key) for key in
-                       ('id', 'thread_id', 'model', 'prompt_sha256', 'selection_sha256', *keys))):
+                       ('id', 'thread_id', 'model', 'prompt_sha256', 'selection_sha256',
+                        'report_progress', 'idle_timeout_seconds', *keys))):
             return False
         if any(op.get('kind') == 'dispatch' and op.get('context', {}).get('task_id') == task_id
                for op in state['ops'].values() if isinstance(op, dict)):

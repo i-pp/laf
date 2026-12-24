@@ -5,6 +5,7 @@ request keys to its thread/turn IDs and persists an explicit FIFO and cursor.
 """
 # Modified 2026-11-13: feature-only provider catalog/immutable effort port; no approval APIs.
 # Modified 2026-11-13: NEW bootstrap bindings require the existing pinned HostGateway.
+# Modified 2026-12-24: separate terminal answers from opt-in item progress.
 from contextlib import contextmanager
 import hashlib
 import json
@@ -32,6 +33,12 @@ LEDGER_BYTES = 2 * 1024**2
 COMPLETION_RESERVE = 64 * 1024
 CATALOG_RESPONSE_BYTES = 20 * 1024
 CATALOG_PAGE_SIZE = 20
+MAX_PROGRESS_ITEMS = 128
+PROGRESS_CATEGORIES = ('commandExecution', 'fileChange', 'mcpToolCall', 'reasoning', 'webSearch')
+PROGRESS_INSTRUCTION = (
+    'For this task, provide brief progress updates in commentary at meaningful milestones during long-running work. '
+    'Keep progress separate from the final answer. Preserve the requested final-answer format exactly. '
+    'Do not disclose private reasoning, credentials, or tool payloads.')
 
 
 class PipelineError(ValueError):
@@ -58,6 +65,33 @@ def history_corroborates_status(turn, status):
 
 def opaque(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', value)
+
+
+def terminal_answer(turn):
+    """Prefer explicit finals. Only old, unphased text can be a fallback."""
+    finals, legacy = [], []
+    for item in turn.get('items', []):
+        if (not isinstance(item, dict) or item.get('type') != 'agentMessage'
+                or not isinstance(item.get('text'), str)):
+            continue
+        if item.get('phase') == 'final_answer':
+            finals.append(item['text'])
+        elif item.get('phase') is None:
+            legacy.append(item['text'])
+    encoded = '\n'.join(finals or legacy).encode()
+    return {'answer': encoded[:4096].decode('utf-8', errors='ignore'),
+            'answer_phase': 'final_answer' if finals else 'unknown',
+            'answer_truncated': len(encoded) > 4096 or turn.get('answer_truncated') is True}
+
+
+def input_intent(thread_id, prompt, model, queue, reasoning_effort, report_progress, idle_timeout_seconds):
+    # Preserve the exact legacy fingerprint when monitoring is off.
+    intent = [thread_id, prompt, model, queue]
+    if reasoning_effort is not None:
+        intent.append({'reasoning_effort': reasoning_effort})
+    if report_progress:
+        intent.append({'report_progress': True, 'idle_timeout_seconds': idle_timeout_seconds})
+    return intent
 
 
 def text(value):
@@ -100,13 +134,17 @@ def tool_definitions():
     body = {'type': 'string', 'minLength': 1, 'maxLength': 4096}
     model = {'type': 'string', 'minLength': 1, 'maxLength': 160}
     effort = {'type': 'string', 'minLength': 1, 'maxLength': 64}
+    task_input = {'thread_id': ident, 'prompt': body, 'model': model, 'reasoning_effort': effort, 'request_key': key,
+                  'report_progress': {'type': 'boolean', 'description': 'Expose latest item category and time for long work. Off by default.'},
+                  'idle_timeout_seconds': {'type': 'integer', 'minimum': 1, 'maximum': 1799,
+                      'description': 'Optional running silence limit. Requires report_progress and must be below timeout_seconds.'}}
     definitions = [
         ('capabilities', {}, [], True),
         ('models_list', {'limit': {'type':'integer','minimum':1,'maximum':20},
                          'cursor': {'type':'string','maxLength':80}}, [], True),
         ('thread_start', {'workspace': key, 'model': model, 'reasoning_effort': effort, 'request_key': key}, ['workspace', 'model', 'request_key'], False),
-        ('task_submit', {'thread_id': ident, 'prompt': body, 'model': model, 'reasoning_effort': effort, 'request_key': key}, ['thread_id', 'prompt', 'request_key'], False),
-        ('chat_store', {'thread_id': ident, 'prompt': body, 'model': model, 'reasoning_effort': effort, 'request_key': key}, ['thread_id', 'prompt', 'request_key'], False),
+        ('task_submit', task_input, ['thread_id', 'prompt', 'request_key'], False),
+        ('chat_store', task_input, ['thread_id', 'prompt', 'request_key'], False),
         ('chat_queue', {'task_id': ident, 'request_key': key}, ['task_id', 'request_key'], False),
         ('chat_steer', {'thread_id': ident, 'prompt': body, 'request_key': key}, ['thread_id', 'prompt', 'request_key'], False),
         ('threads_list', {'limit': {'type':'integer','minimum':1,'maximum':20},
@@ -163,6 +201,11 @@ def validate_arguments(name, args):
             if not valid_reasoning_effort(value): raise PipelineError('INVALID_REASONING_EFFORT')
         elif key == 'model':
             if not opaque(value): raise PipelineError('INVALID_MODEL')
+        elif key == 'report_progress':
+            if type(value) is not bool: raise PipelineError('INVALID_PROGRESS_OPTION')
+        elif key == 'idle_timeout_seconds':
+            if args.get('report_progress') is not True or type(value) is not int or not 1 <= value < 1800:
+                raise PipelineError('INVALID_IDLE_TIMEOUT')
         elif key == 'cursor':
             if not isinstance(value,str) or not re.fullmatch(r'[a-f0-9]{64}:[0-9]{1,6}',value): raise PipelineError('INVALID_CURSOR')
         elif type(value) is not int or value < (1 if key == 'limit' else 0) or (key == 'limit' and value > 50):
@@ -299,6 +342,14 @@ class Pipeline:
             context = prepare(s)
             s['ops'][key] = {'fingerprint': fingerprint, 'kind': kind, 'status': 'ISSUED', 'context': context}
             self._event(s, 'operation_issued', **{'operation': kind, 'request_key_hash': digest(key)})
+            if kind == 'dispatch':
+                task = s['tasks'][context['task_id']]
+                if task.get('report_progress') is True:
+                    # Only dispatch can create the index. Its absence persists
+                    # ambiguity without needing a single extra byte on overflow.
+                    task['progress_items'] = {}
+                    if len(packed(s).encode()) > LEDGER_BYTES - COMPLETION_RESERVE:
+                        task.pop('progress_items')
             return True, s['ops'][key]
         fresh, op = self._mutate(reserve)
         if not fresh:
@@ -324,6 +375,7 @@ class Pipeline:
                         if status == 'FAILED' and 'reasoning_effort_evidence' in task:
                             task['reasoning_effort_evidence']['turn_transport'] = 'rejected'
                         if status == 'FAILED':
+                            task.pop('progress_items', None)
                             s['threads'][task['thread_id']]['active_task'] = None
                             # The notification bridge needs stable routing IDs for a
                             # definitive dispatch failure; never retain server error text.
@@ -676,11 +728,14 @@ class Pipeline:
             self._mutate(preserve)
             raise
 
-    def store(self, thread_id, prompt, request_key, model=None, reasoning_effort=None, *, queue=False, dispatch_now=False):
+    def store(self, thread_id, prompt, request_key, model=None, reasoning_effort=None, *, queue=False, dispatch_now=False,
+              report_progress=False, idle_timeout_seconds=None):
         text(prompt)
-        # Keep historical omitted-input fingerprints intact; explicit effort
-        # is request identity, not a mutable dispatch-time default.
-        args = [thread_id, prompt, model, queue] + ([{'reasoning_effort': reasoning_effort}] if reasoning_effort is not None else [])
+        if type(report_progress) is not bool: raise PipelineError('INVALID_PROGRESS_OPTION')
+        if idle_timeout_seconds is not None and (not report_progress or type(idle_timeout_seconds) is not int
+                or not 1 <= idle_timeout_seconds < self.policy['timeout_seconds']):
+            raise PipelineError('INVALID_IDLE_TIMEOUT')
+        args = input_intent(thread_id, prompt, model, queue, reasoning_effort, report_progress, idle_timeout_seconds)
         prior = self._prior_operation(request_key, 'input', args)
         if prior is not None: return prior
         thread = self._mutate(lambda s: dict(self._thread(s, thread_id)))
@@ -701,6 +756,10 @@ class Pipeline:
                 'prompt_sha256': digest(prompt), 'state': 'QUEUED' if queue else 'STORED', 'remote_turn': None,
                 'deadline': None, 'answer': None, 'answer_truncated': False, 'stop_sent': False,
                 'queue_seq': len(s['events']) if queue else None, 'pending_turn': None, 'pending_approval_turn': None}
+            if report_progress:
+                s['tasks'][ident]['report_progress'] = True
+                if idle_timeout_seconds is not None:
+                    s['tasks'][ident]['idle_timeout_seconds'] = idle_timeout_seconds
             self._event(s, 'input_queued' if queue else 'input_stored', thread_id, ident)
             return {'task_id': ident, 'selection_sha256': selection['selection_sha256']}
         result = self._operation(request_key, 'input', args, prepare, lambda c: c,
@@ -713,7 +772,7 @@ class Pipeline:
 
     @staticmethod
     def _view(t):
-        return {k: v for k, v in t.items() if k not in ('prompt', 'remote_turn', 'stop_sent', 'pending_turn', 'pending_approval_turn', 'resource_token', 'resource_binding', 'provider_feedback_pending', 'provider_error_pending', 'provider_feedback_uncertain', 'provider_error_uncertain', 'pending_provider_turns', 'pending_provider_turn_overflow', 'pending_provider_error_overflow')}
+        return {k: v for k, v in t.items() if k not in ('progress_items', 'prompt', 'remote_turn', 'stop_sent', 'pending_turn', 'pending_approval_turn', 'resource_token', 'resource_binding', 'provider_feedback_pending', 'provider_error_pending', 'provider_feedback_uncertain', 'provider_error_uncertain', 'pending_provider_turns', 'pending_provider_turn_overflow', 'pending_provider_error_overflow')}
 
     def queue(self, task_id, request_key):
         def prepare(s):
@@ -822,7 +881,10 @@ class Pipeline:
             self._assert_selection(task)
             if task['selection_sha256'] != selection_sha256: raise PipelineError('IMMUTABLE_MODEL_SELECTION_CHANGED')
             if not self.room(s, task['thread_id']): raise PipelineError('CONCURRENCY_HELD')
-            task['state'], task['deadline'] = 'DISPATCHING', self.clock() + self.policy['timeout_seconds']
+            now = self.clock()
+            task['state'], task['deadline'] = 'DISPATCHING', now + self.policy['timeout_seconds']
+            if 'idle_timeout_seconds' in task:
+                task['idle_deadline'] = min(task['deadline'], now + task['idle_timeout_seconds'])
             thread['active_task'] = ident
             task['reasoning_effort_evidence']['turn_transport'] = 'outcome_unknown'
             if 'context_reasoning_effort_evidence' in thread:
@@ -833,6 +895,11 @@ class Pipeline:
             turn = result['turn']
             if not opaque(turn.get('id')): raise PipelineError('INVALID_TURN', 'UNKNOWN')
             task['remote_turn'] = turn['id']
+            # Only the acknowledged turn may consume replay capacity after binding.
+            if 'progress_items' in task:
+                prefix = digest(turn['id']) + ':'
+                task['progress_items'] = {key[len(prefix):]: edge for key, edge in task['progress_items'].items()
+                                          if key.startswith(prefix)}
             task['reasoning_effort_evidence']['turn_transport'] = 'acknowledged'
             if task['state'] in ('DISPATCHING', 'UNKNOWN'): task['state'] = 'RUNNING'
             candidates=task.pop('pending_provider_turns',{})
@@ -851,9 +918,12 @@ class Pipeline:
                 self._event(s, 'approval_waiting', task['thread_id'], ident, automatic_approval=False)
             self._event(s, 'turn_bound', task['thread_id'], ident)
             return self._view(task)
+        turn_input = [{'type': 'text', 'text': task['prompt'], 'text_elements': []}]
+        if task.get('report_progress') is True:
+            turn_input.append({'type': 'text', 'text': PROGRESS_INSTRUCTION, 'text_elements': []})
         result=self._operation('dispatch:' + ident, 'dispatch', ident, prepare,
             lambda c: self.client.request('turn/start', {'threadId': c['remote_thread'], 'clientUserMessageId': ident,
-                'model': task['model'], 'effort': task['reasoning_effort'], 'input': [{'type': 'text', 'text': task['prompt'], 'text_elements': []}],
+                'model': task['model'], 'effort': task['reasoning_effort'], 'input': turn_input,
                 'cwd': self.policy['workspaces'][self._mutate(lambda s: self._thread(s, task['thread_id'])['workspace'])],
                 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'sandboxPolicy': {'type': 'readOnly'}}), finish)
         if getattr(getattr(self,'resource_gate',None),'policy',{}).get('schema')==3:
@@ -887,10 +957,8 @@ class Pipeline:
                 task.update(state='UNKNOWN',provider_feedback_uncertain=True,reason_code='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN')
                 return
         if task['state'] in TERMINAL: return
-        answer = '\n'.join(i['text'] for i in turn.get('items', []) if isinstance(i, dict) and i.get('type') == 'agentMessage' and isinstance(i.get('text'), str))
-        encoded = answer.encode()
-        task.update(state=state, answer=encoded[:4096].decode('utf-8', errors='ignore'),
-                    answer_truncated=len(encoded) > 4096 or turn.get('answer_truncated') is True)
+        task.update(state=state, **terminal_answer(turn))
+        task.pop('progress_items', None)
         if (task.get('reason_code')=='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN'
                 and not any(task.get(key) for key in ('provider_feedback_pending','provider_error_pending','provider_feedback_uncertain','provider_error_uncertain'))):task.pop('reason_code')
         if s['threads'][task['thread_id']]['active_task']==task['id']:s['threads'][task['thread_id']]['active_task']=None
@@ -977,6 +1045,59 @@ class Pipeline:
         return self._operation(request_key, 'archive', thread_id, prepare,
             lambda c: self.client.request('thread/archive', {'threadId': c['remote_id']}), finish)
 
+    def _progress(self, s, task, method, params):
+        turn = params.get('turnId')
+        if (task.get('report_progress') is not True or task['stop_sent']
+                or not opaque(params.get('threadId')) or not opaque(turn)):
+            return
+        preack = task['state'] == 'DISPATCHING' and task['remote_turn'] is None
+        if not preack and (task['state'] != 'RUNNING' or turn != task['remote_turn']):
+            return
+        item = params.get('item')
+        if not isinstance(item, dict) or not opaque(item.get('id')):
+            return
+        category = item.get('type')
+        if category == 'agentMessage' and item.get('phase') == 'commentary':
+            category = 'commentary'
+        elif category not in PROGRESS_CATEGORIES:
+            return
+
+        # Remember item identity, never its contents. A completion may be the
+        # first observation. Never evict an identity and accept its replay.
+        seen = task.get('progress_items')
+        if seen is None:
+            return
+        key = digest([turn, item['id']])
+        if preack:
+            # Keep one bounded index across all candidate turns until turn/start replies.
+            key = digest(turn) + ':' + key
+        if key in seen and (method != 'item/completed' or seen[key] != category):
+            return
+        now = self.clock()
+        if (now + self.policy['timeout_seconds'] < task['deadline']
+                or now < task.get('progress', {}).get('at', 0) or now >= task['deadline']
+                or now >= task.get('idle_deadline', task['deadline'])):
+            return
+        # Only binding can free identity slots. A full bound index can
+        # still track completions without ever admitting the skipped key.
+        if key not in seen and len(seen) >= MAX_PROGRESS_ITEMS:
+            if preack:
+                task.pop('progress_items')
+            return
+        # Ledger space can recover even after binding. Drop the index so
+        # a lost observation cannot refresh silence on replay or restart.
+        if len(packed(s).encode()) + 512 > LEDGER_BYTES - COMPLETION_RESERVE:
+            task.pop('progress_items')
+            return
+        seen[key] = category if method == 'item/started' else None
+        # A pre-ACK observation can suppress an exact replay after binding,
+        # but cannot establish a turn, report progress or reset silence.
+        if preack:
+            return
+        task['progress'] = {'category': category, 'at': now}
+        if 'idle_timeout_seconds' in task:
+            task['idle_deadline'] = min(task['deadline'], now + task['idle_timeout_seconds'])
+
     def receive(self, message):
         # Only recognized metadata is exported. Approval IDs are not capabilities.
         if isinstance(message, dict) and 'message' in message: message = message['message']
@@ -1002,16 +1123,18 @@ class Pipeline:
                             if native in candidates or len(candidates)<32:
                                 candidates.setdefault(native,{'id':native})['preack_error']=True
                             else:task['pending_provider_error_overflow']=True
-            if method == 'turn/completed':
+            if method in ('item/started', 'item/completed') and 'id' not in message:
+                self._progress(s, task, method, params)
+            elif method == 'turn/completed':
                 turn = params.get('turn', {})
                 if task['remote_turn'] and turn.get('id') == task['remote_turn']: self._adopt_turn(s,task,turn,terminal_event=True)
                 elif task['state'] == 'DISPATCHING' and task['remote_turn'] is None and opaque(turn.get('id')):
                     # Retain only bounded answer text, never command/tool payloads.
-                    answer = '\n'.join(i['text'] for i in turn.get('items', []) if isinstance(i, dict)
-                                       and i.get('type') == 'agentMessage' and isinstance(i.get('text'), str))
+                    answer = terminal_answer(turn)
                     compact = {'id': turn['id'], 'status': turn.get('status'),
-                        'answer_truncated': len(answer.encode()) > 4096,
-                        'items': [{'type': 'agentMessage', 'text': answer.encode()[:4096].decode('utf-8', errors='ignore')}]}
+                        'answer_truncated': answer['answer_truncated'],
+                        'items': [{'type': 'agentMessage', 'text': answer['answer'],
+                                   'phase': 'final_answer' if answer['answer_phase'] == 'final_answer' else None}]}
                     if getattr(getattr(self,'resource_gate',None),'policy',{}).get('schema')==3:
                         from resource_admission import provider_restriction
                         import provider_control
@@ -1038,7 +1161,12 @@ class Pipeline:
         for ident in tasks:
             self.refresh(ident)
             task = self._mutate(lambda s: dict(self._task(s, ident)))
-            if task['state'] in HELD and task['deadline'] <= self.clock() and not task['stop_sent']:
+            # Waiting for approval and uncertain outcomes retain only the
+            # existing hard stop. An interrupt never releases a held slot.
+            deadline = task['deadline']
+            if task['state'] == 'RUNNING':
+                deadline = min(deadline, task.get('idle_deadline', deadline))
+            if task['state'] in HELD and deadline <= self.clock() and not task['stop_sent']:
                 try: self.cancel(ident, 'deadline:' + ident)
                 except PipelineError: pass  # UNKNOWN still holds its slot; never redispatch.
         self.sync_notifications()
