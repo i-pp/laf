@@ -6,6 +6,7 @@ request keys to its thread/turn IDs and persists an explicit FIFO and cursor.
 # Modified 2026-11-13: feature-only provider catalog/immutable effort port; no approval APIs.
 # Modified 2026-11-13: NEW bootstrap bindings require the existing pinned HostGateway.
 # Modified 2026-12-24: separate terminal answers from opt-in item progress.
+# Modified 2026-12-24: require completion notifications and retain owned split finals.
 from contextlib import contextmanager
 import hashlib
 import json
@@ -31,6 +32,8 @@ MAX_EVENTS = 4096
 MAX_OPS = 512
 LEDGER_BYTES = 2 * 1024**2
 COMPLETION_RESERVE = 64 * 1024
+ANSWER_BYTES = 4096
+MAX_FINAL_ITEMS = 128
 CATALOG_RESPONSE_BYTES = 20 * 1024
 CATALOG_PAGE_SIZE = 20
 MAX_PROGRESS_ITEMS = 128
@@ -67,21 +70,70 @@ def opaque(value):
     return isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', value)
 
 
-def terminal_answer(turn):
+def terminal_answer(turn, pending=None):
     """Prefer explicit finals. Only old, unphased text can be a fallback."""
     finals, legacy = [], []
+    seen = set()
+    truncated = turn.get('answer_truncated') is True
     for item in turn.get('items', []):
         if (not isinstance(item, dict) or item.get('type') != 'agentMessage'
                 or not isinstance(item.get('text'), str)):
             continue
         if item.get('phase') == 'final_answer':
+            # Snapshot order wins. Without an identity each occurrence counts.
+            ident = item.get('id')
+            if opaque(ident):
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            # Even empty messages consume one separator after the first.
+            if len(finals) > ANSWER_BYTES:
+                truncated = True
+                break
             finals.append(item['text'])
         elif item.get('phase') is None:
             legacy.append(item['text'])
+    if not finals and pending and (pending['parts'] or pending['truncated']):
+        # Even a fully truncated explicit final must suppress legacy text.
+        finals = pending['parts'] or ['']
+        truncated = truncated or pending['truncated']
     encoded = '\n'.join(finals or legacy).encode()
-    return {'answer': encoded[:4096].decode('utf-8', errors='ignore'),
+    return {'answer': encoded[:ANSWER_BYTES].decode('utf-8', errors='ignore'),
             'answer_phase': 'final_answer' if finals else 'unknown',
-            'answer_truncated': len(encoded) > 4096 or turn.get('answer_truncated') is True}
+            'answer_truncated': len(encoded) > ANSWER_BYTES or truncated}
+
+
+def retain_final(state, task, params):
+    # Unlike progress identities, text must never be staged for candidate turns.
+    item = params.get('item')
+    if (not task.get('remote_turn') or params.get('turnId') != task['remote_turn']
+            or task['state'] not in HELD or not isinstance(item, dict) or not opaque(item.get('id'))
+            or item.get('type') != 'agentMessage' or item.get('phase') != 'final_answer'
+            or not isinstance(item.get('text'), str)):
+        return
+    pending = task.setdefault('pending_final', {'ids': [], 'parts': [], 'truncated': False})
+    parts = pending['parts']
+    # Pre-identity ledgers can still supply their prefix, but cannot distinguish
+    # a replay from a new item. Never infer identity from the text.
+    ids = pending.get('ids')
+    key = digest(item['id'])
+    if pending['truncated'] or (ids is not None and key in ids):
+        return
+    # Include the newline before each subsequent part in the same byte budget.
+    remaining = ANSWER_BYTES - sum(len(part.encode()) + 1 for part in parts)
+    if ids is None or len(ids) >= MAX_FINAL_ITEMS or remaining < 0:
+        pending['truncated'] = True
+        return
+    encoded = item['text'][:remaining + 1].encode()
+    ids.append(key)
+    parts.append(encoded[:remaining].decode('utf-8', errors='ignore'))
+    pending['truncated'] = len(encoded) > remaining
+    # JSON escapes can expand a byte sixfold. Check the actual ledger and
+    # freeze the prefix on overflow, even if another task later frees space.
+    if len(packed(state).encode()) > LEDGER_BYTES - COMPLETION_RESERVE:
+        ids.pop()
+        parts.pop()
+        pending['truncated'] = True
 
 
 def input_intent(thread_id, prompt, model, queue, reasoning_effort, report_progress, idle_timeout_seconds):
@@ -772,7 +824,7 @@ class Pipeline:
 
     @staticmethod
     def _view(t):
-        return {k: v for k, v in t.items() if k not in ('progress_items', 'prompt', 'remote_turn', 'stop_sent', 'pending_turn', 'pending_approval_turn', 'resource_token', 'resource_binding', 'provider_feedback_pending', 'provider_error_pending', 'provider_feedback_uncertain', 'provider_error_uncertain', 'pending_provider_turns', 'pending_provider_turn_overflow', 'pending_provider_error_overflow')}
+        return {k: v for k, v in t.items() if k not in ('pending_final', 'progress_items', 'prompt', 'remote_turn', 'stop_sent', 'pending_turn', 'pending_approval_turn', 'resource_token', 'resource_binding', 'provider_feedback_pending', 'provider_error_pending', 'provider_feedback_uncertain', 'provider_error_uncertain', 'pending_provider_turns', 'pending_provider_turn_overflow', 'pending_provider_error_overflow')}
 
     def queue(self, task_id, request_key):
         def prepare(s):
@@ -895,6 +947,9 @@ class Pipeline:
             turn = result['turn']
             if not opaque(turn.get('id')): raise PipelineError('INVALID_TURN', 'UNKNOWN')
             task['remote_turn'] = turn['id']
+            # Reserve the truncation flag at binding so a storage refusal
+            # on the first item needs no additional ledger space.
+            task['pending_final'] = {'ids': [], 'parts': [], 'truncated': False}
             # Only the acknowledged turn may consume replay capacity after binding.
             if 'progress_items' in task:
                 prefix = digest(turn['id']) + ':'
@@ -957,7 +1012,7 @@ class Pipeline:
                 task.update(state='UNKNOWN',provider_feedback_uncertain=True,reason_code='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN')
                 return
         if task['state'] in TERMINAL: return
-        task.update(state=state, **terminal_answer(turn))
+        task.update(state=state, **terminal_answer(turn, task.pop('pending_final', None)))
         task.pop('progress_items', None)
         if (task.get('reason_code')=='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN'
                 and not any(task.get(key) for key in ('provider_feedback_pending','provider_error_pending','provider_feedback_uncertain','provider_error_uncertain'))):task.pop('reason_code')
@@ -1100,9 +1155,20 @@ class Pipeline:
 
     def receive(self, message):
         # Only recognized metadata is exported. Approval IDs are not capabilities.
-        if isinstance(message, dict) and 'message' in message: message = message['message']
+        if not isinstance(message, dict): return
+        event = message
+        message = event.get('message', event)
         if not isinstance(message, dict) or not isinstance(message.get('params'), dict): return
         method, params = message.get('method'), message['params']
+        if method in ('turn/completed', 'item/completed', 'item/started'):
+            # Accept raw notifications and ProtocolClient events. Never treat a
+            # server request or a mixed response envelope as lifecycle evidence.
+            if ('message' in event or 'kind' in event) and event.get('kind') != 'notification':
+                return
+            if (not opaque(params.get('threadId')) or event.get('known', True) is not True
+                    or any('id' in frame or 'result' in frame or 'error' in frame
+                           or frame.get('jsonrpc', '2.0') != '2.0' for frame in (event, message))):
+                return
         if getattr(getattr(self,'resource_gate',None),'policy',{}).get('schema')==3:self.resource_gate.notification(message)
         def accept(s):
             thread = next((t for t in s['threads'].values() if t['remote_id'] == params.get('threadId')), None)
@@ -1123,22 +1189,38 @@ class Pipeline:
                             if native in candidates or len(candidates)<32:
                                 candidates.setdefault(native,{'id':native})['preack_error']=True
                             else:task['pending_provider_error_overflow']=True
-            if method in ('item/started', 'item/completed') and 'id' not in message:
+            if method in ('item/started', 'item/completed'):
+                if method == 'item/completed':
+                    retain_final(s, task, params)
                 self._progress(s, task, method, params)
             elif method == 'turn/completed':
-                turn = params.get('turn', {})
+                turn = params.get('turn')
+                if (not isinstance(turn, dict) or not opaque(turn.get('id'))
+                        or not isinstance(turn.get('status'), str) or not isinstance(turn.get('items'), list)):
+                    return
                 if task['remote_turn'] and turn.get('id') == task['remote_turn']: self._adopt_turn(s,task,turn,terminal_event=True)
-                elif task['state'] == 'DISPATCHING' and task['remote_turn'] is None and opaque(turn.get('id')):
+                elif task['state'] == 'DISPATCHING' and task['remote_turn'] is None:
                     # Retain only bounded answer text, never command/tool payloads.
                     answer = terminal_answer(turn)
+                    provider = getattr(getattr(self, 'resource_gate', None), 'policy', {}).get('schema') == 3
+                    if provider:
+                        candidates = task.setdefault('pending_provider_turns', {})
+                        previous = candidates.get(turn['id'], {})
+                    else:
+                        previous = task.get('pending_turn') or {}
+                    # A sparse duplicate before binding cannot erase an explicit final.
+                    if (answer['answer_phase'] != 'final_answer' and previous.get('id') == turn['id']
+                            and previous.get('status') == turn['status']):
+                        prior = terminal_answer(previous)
+                        if prior['answer_phase'] == 'final_answer':
+                            answer = prior
                     compact = {'id': turn['id'], 'status': turn.get('status'),
                         'answer_truncated': answer['answer_truncated'],
                         'items': [{'type': 'agentMessage', 'text': answer['answer'],
                                    'phase': 'final_answer' if answer['answer_phase'] == 'final_answer' else None}]}
-                    if getattr(getattr(self,'resource_gate',None),'policy',{}).get('schema')==3:
+                    if provider:
                         from resource_admission import provider_restriction
                         import provider_control
-                        candidates=task.setdefault('pending_provider_turns',{});previous=candidates.get(turn['id'],{})
                         compact['provider_restriction']=provider_restriction(data=turn.get('error')) or previous.get('provider_restriction') is True
                         compact['preack_error']=previous.get('preack_error') is True
                         compact['provider_error_unknown']=previous.get('provider_error_unknown') is True or ('error' in turn and not provider_control.terminal_error_complete(turn['error']))
