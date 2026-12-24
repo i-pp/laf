@@ -3,6 +3,7 @@
 Modified 2026-11-13: pin validated ordinary-pool policy and sample memory admission.
 Modified 2026-11-15: fixed, redacted task wait codes for queue observability.
 Modified 2026-11-15: immutable bootstrap resource-policy selection.
+Modified 2026-12-24: share bootstrap generation calculation with cold recovery.
 """
 
 from contextlib import ExitStack, closing, contextmanager
@@ -71,9 +72,20 @@ def _selector_stat(path):
     except FileNotFoundError: return None
 
 
+def bind_generation(value, raw):
+    """Bind an effective scheduler configuration to the exact bootstrap bytes."""
+    from backend_state import state_sha256
+    value = dict(value)
+    value.pop('pool_generation')
+    value['bootstrap_bindings_sha256'] = state_sha256(raw)
+    value['pool_generation'] = hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
+    return value
+
+
 def configuration(*, codex_pipeline=False):
     """Select immutable bootstrap policy without changing packaged source."""
-    from backend_state import FILE, load_state, scheduler_binding_policy, single_ordinary_settings, state_sha256
+    from backend_state import FILE, load_state, scheduler_binding_policy, single_ordinary_settings
     project = CONFIG.parent
     runtime = project / '.runtime/main'
     marker = runtime / FILE
@@ -87,11 +99,7 @@ def configuration(*, codex_pipeline=False):
                      if 'profile' in binding else
                      validate_configuration(scheduler_binding_policy(binding),
                                             codex_pipeline=codex_pipeline))
-            value.pop('pool_generation')
-            value['bootstrap_bindings_sha256'] = state_sha256(raw)
-            value['pool_generation'] = hashlib.sha256(
-                json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')).hexdigest()
-            return value
+            return bind_generation(value, raw)
     else:
         selection = project / 'config/policy.json'
         selected_info = _selector_stat(selection)

@@ -20,9 +20,11 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2026-12-24: isolated native device recovery and retained-ledger tests.
+# Modified 2026-12-24: verify cold and startup generation evidence without adoption.
 """Run only via the supported focused or integrated source isolation runner."""
 from contextlib import closing, redirect_stderr, redirect_stdout
 import copy
+import hashlib
 import io
 import json
 import os
@@ -37,6 +39,7 @@ require_isolated()
 import test_bootstrap_bindings as fixtures
 import backend_state
 import native_recovery as recovery
+import resources
 import scheduler
 from codex_host import HostGateway, executor_snapshot
 from codex_pipeline import HELD, Pipeline, PipelineError
@@ -122,9 +125,13 @@ class Recovery(unittest.TestCase):
             scheduler.initialize(store)
         for name in ('tasks.sqlite', 'runner.lock'):
             (self.runtime / name).chmod(0o600)
-        with lease(self.runtime / 'daemon.lock'), pool_generation(
-                self.runtime, scheduler.configuration(codex_pipeline=True), daemon_owned=True):
+        project = self.runtime.parent.parent
+        with patch.object(scheduler, 'CONFIG', project / 'scheduler-config.json'), \
+                patch.object(resources, 'CONFIG', project / 'resource-limits.json'):
+            self.settings = scheduler.configuration(codex_pipeline=True)
+        with lease(self.runtime / 'daemon.lock'), pool_generation(self.runtime, self.settings, daemon_owned=True):
             pass
+        self.generation = self.runtime / 'leases/pool-generation.lock'
         self.cleanup = self.runtime / 'codex-pipeline-cleanup.json'
         self.cleanup.write_text('{"status":"RELEASED","automatic_retry":false}')
         self.cleanup.chmod(0o600)
@@ -152,6 +159,257 @@ class Recovery(unittest.TestCase):
     def refuse(self):
         self.cli(self.args + ['--dry-run'], 1)
         self.assertFalse(self.receipt.exists())
+
+    def pool_snapshot(self):
+        return self.generation.read_bytes(), backend_state.file_identity(self.generation.stat())
+
+    def refuse_generation(self, plan, code=None):
+        before = self.pool_snapshot()
+        paths = (self.marker, self.db, self.cleanup, self.runtime / 'tasks.sqlite')
+        contents = [p.read_bytes() for p in paths]
+        with patch.object(Pipeline, '__init__', side_effect=AssertionError('No pipeline restart')), \
+                patch.object(Pipeline, '_dispatch', side_effect=AssertionError('No replay')):
+            for args in (['--dry-run'], ['--plan-sha256', plan]):
+                error = self.cli(self.args + args, 1)
+                if code:
+                    self.assertIn(code, error)
+                self.assertFalse(self.receipt.exists())
+                self.assertEqual(before, self.pool_snapshot())
+                self.assertEqual(contents, [p.read_bytes() for p in paths])
+
+    def test_default_pool_rejects_stale_mode_capacity_and_malformed_records(self):
+        self.retained()
+        plan = self.plan()
+        raw = self.generation.read_bytes()
+        good = json.loads(raw)
+        ordinary = scheduler.configuration()
+        self.assertNotEqual(ordinary['pool_generation'], good['generation'])
+        invalid = [b'', b'{', b'\xff', b'[]', b'{}', raw.ljust(4097),
+                   b'{"schema_version":1,' + raw[1:], b'[' * 1500 + b']' * 1500]
+        for change in ({'generation': '0' * 64}, {'generation': ordinary['pool_generation']},
+                       {'maximum_sessions': 1}, {'maximum_sessions': float(good['maximum_sessions'])},
+                       {'schema_version': True}, {'extra': 1}):
+            invalid.append(json.dumps({**good, **change}).encode())
+        invalid.append(json.dumps({'schema_version': 2, 'generation': good['generation'],
+                                   'admission_mode': 'resources'}).encode())
+        for index, data in enumerate(invalid):
+            with self.subTest(case=index):
+                self.generation.write_bytes(data)
+                self.refuse_generation(plan, 'NATIVE_RECOVERY_POOL_')
+
+    def test_missing_or_aliased_generation_is_never_initialized(self):
+        self.retained()
+        plan = self.plan()
+        saved = self.generation.with_suffix('.saved')
+        self.generation.rename(saved)
+        self.refuse()
+        self.apply(plan, 1)
+        self.assertFalse(self.generation.exists())
+        self.assertFalse(self.receipt.exists())
+        self.generation.symlink_to(saved)
+        self.refuse_generation(plan)
+        self.generation.unlink()
+        self.generation.hardlink_to(saved)
+        self.refuse_generation(plan)
+
+    def test_default_pool_uses_both_target_prefix_files_not_importing_tree(self):
+        self.retained()
+        plan = self.plan()
+        project = self.runtime.parent.parent
+        for name, key in (('scheduler-config.json', 'task_timeout'), ('resource-limits.json', 'log_bytes')):
+            with self.subTest(name=name):
+                path = project / name
+                raw = path.read_bytes()
+                value = json.loads(raw)
+                value[key] += 1
+                path.write_text(json.dumps(value))
+                self.refuse_generation(plan, 'NATIVE_RECOVERY_POOL_MISMATCH')
+                path.write_bytes(raw)
+        with patch.object(scheduler, 'CONFIG', self.parent / 'absent'), \
+                patch.object(resources, 'CONFIG', self.parent / 'absent'):
+            self.assertEqual(self.apply(plan)['status'], 'recovered')
+            self.assertEqual(self.executor(), self.original)
+        path.write_text(json.dumps(value))
+        with self.assertRaisesRegex(PipelineError, 'POOL_MISMATCH'):
+            self.executor()
+
+    def test_resource_policy_cannot_use_legacy_pool_evidence(self):
+        self.retained()
+        plan = self.plan()
+        path = self.runtime.parent.parent / 'scheduler-config.json'
+        value = json.loads(path.read_bytes())
+        value['resource_admission'] = {}
+        path.write_text(json.dumps(value))
+        self.refuse_generation(plan, 'EXTERNAL_RESOURCE_STATE_UNVERIFIED')
+
+    def test_bound_resource_policy_refuses_without_probing_external_state(self):
+        import test_resource_only as resource_fixture
+        value = json.loads((self.runtime.parent.parent / 'scheduler-config.json').read_bytes())
+        value.pop('maximum_sessions')
+        policy = resource_fixture.policy()
+        vector = resource_fixture.fixtures.v
+        policy.update(capacity=vector(10000, 32 << 30, 0, 0), reserve=vector(1000, 2 << 30, 0, 0),
+                      pipeline=vector(100, 512 << 20, 0, 0))
+        path = self.parent / 'scheduler.json'
+        path.write_text(json.dumps({**value, 'resource_admission': policy}))
+        path.chmod(0o600)
+        with patch('resource_admission.Ledger', side_effect=AssertionError('No external state')):
+            boot.configure_resource_policy(self.prefix, policy_file=path,
+                                           policy_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            self.retained()
+            self.assertEqual(json.loads(self.generation.read_bytes())['schema_version'], 2)
+            self.refuse_generation('0' * 64, 'EXTERNAL_RESOURCE_STATE_UNVERIFIED')
+
+    def test_pool_plan_pins_bytes_and_inode_even_if_decoded_policy_is_identical(self):
+        self.retained()
+        reviewed = self.cli(self.args + ['--dry-run'])
+        raw, identity = self.pool_snapshot()
+        self.assertEqual(reviewed['pool_sha256'], recovery.digest({
+            'identity': identity, 'sha256': hashlib.sha256(raw).hexdigest()}))
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                if replace:
+                    self.generation.rename(self.generation.with_suffix('.old'))
+                self.generation.write_bytes(raw.ljust(4096))
+                self.generation.chmod(0o600)
+                before = self.pool_snapshot()
+                self.assertIn('PLAN_CHANGED', self.apply(reviewed['plan_sha256'], 1))
+                self.assertFalse(self.receipt.exists())
+                current = self.cli(self.args + ['--dry-run'])
+                self.assertNotEqual(current['pool_sha256'], reviewed['pool_sha256'])
+                self.assertEqual(before, self.pool_snapshot())
+                reviewed = current
+
+    def test_pool_change_during_staging_refuses_before_link(self):
+        self.retained()
+        plan = self.plan()
+        sync = os.fsync
+        changed = self.generation.read_bytes() + b' '
+
+        def mutate(fd):
+            sync(fd)
+            with self.assertRaises(RuntimeError):
+                lease(self.generation, shared=True)
+            self.generation.write_bytes(changed)
+
+        with patch('os.fsync', mutate), patch('os.link', side_effect=AssertionError('No publication')):
+            self.assertIn('STATE_CHANGED', self.apply(plan, 1))
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.generation.read_bytes(), changed)
+
+    def test_pool_swap_after_link_leaves_unusable_receipt_without_rollback(self):
+        self.retained()
+        plan = self.plan()
+        link = os.link
+        raw = self.generation.read_bytes()
+
+        def swap(*args, **kwargs):
+            link(*args, **kwargs)
+            self.generation.rename(self.generation.with_suffix('.old'))
+            self.generation.write_bytes(raw)
+            self.generation.chmod(0o600)
+
+        with patch('os.link', swap):
+            self.apply(plan, 1)
+        published = self.receipt.read_bytes()
+        with self.assertRaisesRegex(PipelineError, 'POOL_CHANGED'):
+            self.executor()
+        self.assertEqual(self.receipt.read_bytes(), published)
+        self.assertEqual(self.generation.read_bytes(), raw)
+
+    def test_shared_executor_and_daemon_leases_exclude_cold_recovery_and_writers(self):
+        self.retained()
+        before = self.pool_snapshot()
+        plan = self.plan()
+        with lease(self.generation, shared=True):
+            self.refuse_generation(plan)
+        self.apply(plan)
+        with lease(self.generation), self.assertRaises(BlockingIOError):
+            self.executor()
+        with lease(self.runtime / 'daemon.lock'), pool_generation(self.runtime, self.settings, daemon_owned=True):
+            with self.assertRaises(RuntimeError):
+                lease(self.generation)
+            self.assertEqual(self.executor(), self.original)
+        with lease(self.generation):
+            pass
+        self.assertEqual(before, self.pool_snapshot())
+
+    def test_daemon_refuses_before_adoption_and_executor_rejects_changed_generation(self):
+        self.retained()
+        plan = self.plan()
+        with lease(self.runtime / 'daemon.lock'), \
+                patch('concurrency._pin_generation', side_effect=AssertionError('No idle adoption')), \
+                self.assertRaisesRegex(PipelineError, 'NATIVE_BINARY_IDENTITY_CHANGED'):
+            pool_generation(self.runtime, self.settings, daemon_owned=True)
+        self.apply(plan)
+        receipt = self.receipt.read_bytes()
+        raw = self.generation.read_bytes()
+        stale = json.dumps({**json.loads(raw), 'generation': 'a' * 64}).encode()
+        with lease(self.runtime / 'daemon.lock'), \
+                patch('concurrency._pin_generation', side_effect=AssertionError('No idle adoption')):
+            with self.assertRaisesRegex(PipelineError, 'POOL_MISMATCH'):
+                pool_generation(self.runtime, {**self.settings, 'pool_generation': 'a' * 64}, daemon_owned=True)
+            with lease(self.runtime / 'leases/slot-7.lock'), self.assertRaises(BlockingIOError):
+                pool_generation(self.runtime, self.settings, daemon_owned=True)
+            for data in (stale, b'', b'{', raw + b' '):
+                with self.subTest(size=len(data)):
+                    self.generation.write_bytes(data)
+                    before = self.pool_snapshot()
+                    with self.assertRaises(PipelineError):
+                        pool_generation(self.runtime, self.settings, daemon_owned=True)
+                    with self.assertRaises(PipelineError):
+                        self.executor()
+                    self.assertEqual(before, self.pool_snapshot())
+            self.generation.unlink()
+            with self.assertRaises(FileNotFoundError):
+                pool_generation(self.runtime, self.settings, daemon_owned=True)
+            with self.assertRaises(FileNotFoundError):
+                self.executor()
+            self.assertFalse(self.generation.exists())
+        self.assertEqual(receipt, self.receipt.read_bytes())
+
+    def test_old_receipt_without_pool_evidence_cannot_be_upgraded(self):
+        self.retained()
+        plan = self.plan()
+        self.apply(plan)
+        record = json.loads(self.receipt.read_bytes())
+        record['plan'].pop('pool_sha256')
+        record['plan']['schema'] = 1
+        record['plan_sha256'] = recovery.digest(record['plan'])
+        old = recovery.packed(record).encode()
+        self.receipt.write_bytes(old)
+        before = self.pool_snapshot()
+        self.cli(self.args + ['--dry-run'], 1)
+        self.apply(plan, 1)
+        with self.assertRaises(PipelineError):
+            self.executor()
+        self.assertEqual(old, self.receipt.read_bytes())
+        self.assertEqual(before, self.pool_snapshot())
+
+    def test_executor_rechecks_pool_after_hashing_with_lease_retained(self):
+        self.retained()
+        self.apply(self.plan())
+        with patch.object(HostGateway, 'require_host'):
+            gateway = HostGateway(self.runtime, str(self.main), self.runtime.parent.parent,
+                                  lambda: False, transport_factory=lambda _: self.fail('No native transport'))
+        self.addCleanup(gateway.close)
+        cleanup = self.cleanup.read_bytes()
+        verify = recovery.verify_pair
+        changed = self.generation.read_bytes() + b' '
+
+        def mutate(*args):
+            with self.assertRaises(RuntimeError):
+                lease(self.generation)
+            result = verify(*args)
+            self.generation.write_bytes(changed)
+            return result
+
+        with patch.object(HostGateway, 'require_host'), patch.object(recovery, 'verify_pair', mutate), \
+                self.assertRaisesRegex(PipelineError, 'POOL_CHANGED'):
+            gateway.connect()
+        self.assertIsNone(gateway.transport)
+        self.assertEqual(cleanup, self.cleanup.read_bytes())
+        self.assertEqual(changed, self.generation.read_bytes())
 
     def test_pair_recovery_preserves_hashes_rows_receipts_and_duplicate_on_restart(self):
         self.retained()
@@ -191,15 +449,32 @@ class Recovery(unittest.TestCase):
         self.refuse()
         self.assertEqual(self.executor(), self.original)
 
-    def test_legacy_single_recovery_preserves_pool_generation_and_terminal_history(self):
-        from test_codex_catalog_effort import Peer
-
+    def single_prefix(self):
         self.prefix = self.parent / 'single'
         boot.prepare_prefix(self.prefix, sdk_python=self.sdk, single_ordinary_slot=True)
         project = self.prefix / 'runtime/private_codex'
         self.runtime = project / '.runtime/main'
         self.marker = self.runtime / backend_state.FILE
         self.stack.enter_context(patch.object(scheduler, 'CONFIG', project / 'scheduler-config.json'))
+
+    def test_legacy_single_rejects_unbound_and_stale_binding_generations(self):
+        self.single_prefix()
+        self.retained()
+        plan = self.plan()
+        settings = backend_state.single_ordinary_settings(
+            self.state()['scheduler'], self.runtime.parent.parent, codex_pipeline=True)
+        stale = scheduler.bind_generation(settings, self.marker.read_bytes() + b'\n')
+        for candidate in (settings, stale, scheduler.configuration()):
+            with self.subTest(generation=candidate['pool_generation']):
+                self.assertNotEqual(candidate['pool_generation'], self.settings['pool_generation'])
+                self.generation.write_text(json.dumps({'schema_version': 1, 'maximum_sessions': 1,
+                                                       'generation': candidate['pool_generation']}))
+                self.refuse_generation(plan, 'NATIVE_RECOVERY_POOL_MISMATCH')
+
+    def test_legacy_single_recovery_preserves_pool_generation_and_terminal_history(self):
+        from test_codex_catalog_effort import Peer
+
+        self.single_prefix()
         self.bind()
         self.stopped_files()
         settings = scheduler.configuration(codex_pipeline=True)
@@ -250,6 +525,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(current, settings)
         with lease(self.runtime / 'daemon.lock'), pool_generation(self.runtime, current, daemon_owned=True):
             self.assertEqual(generation.read_bytes(), record)
+            self.assertEqual(self.executor(), self.original)
             reopened = self.pipeline(peer.client)
             self.assertEqual(reopened.policy_hash, pipe.policy_hash)
             duplicate = reopened.store(**request)
@@ -339,11 +615,11 @@ class Recovery(unittest.TestCase):
 
     def test_all_held_and_pending_states_remain_intact(self):
         self.retained()
+        plan = self.plan()
         for status in HELD | {'QUEUED', 'STORED', 'BLOCKED', 'UNRECOGNIZED'}:
             self.pipe._mutate(lambda s: s['tasks'][self.task].update(state=status))
-            before = self.db.read_bytes()
-            self.refuse()
-            self.assertEqual(self.db.read_bytes(), before)
+            with self.subTest(status=status):
+                self.refuse_generation(plan, 'MIGRATION_REQUIRES_TERMINAL_TASKS')
 
     def test_independent_operation_thread_cleanup_and_policy_uncertainty(self):
         self.retained()

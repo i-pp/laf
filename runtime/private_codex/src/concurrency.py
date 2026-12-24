@@ -1,6 +1,7 @@
 """Process-scoped leases for one pinned, configurable ordinary session pool.
 
 Modified 2026-11-13: serialize bounded pool admission and preserve live generations.
+Modified 2026-12-24: join reviewed native recovery generations without idle adoption.
 """
 
 from contextlib import contextmanager, ExitStack
@@ -85,6 +86,10 @@ def pool_generation(root, settings, *, daemon_owned=False, worker=False):
         can_rebind = daemon_owned
         if daemon_owned:
             stack.enter_context(lease(root / "leases" / "pool-daemon.lock"))
+            if settings.get('codex_pipeline'):
+                from native_recovery import retain_recovered_pool
+                if retain_recovered_pool(stack, root, settings):
+                    return stack.pop_all()
         else:
             try:
                 admission = lease(root / "daemon.lock", shared=True)

@@ -24,6 +24,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 <!-- Modified 2026-11-22: confirm the Codex model ID before the first binding. -->
 <!-- Modified 2026-12-24: document opt-in cold native device recovery. -->
+<!-- Modified 2026-12-24: describe the retained pipeline pool generation requirement. -->
 
 # Prepare a new private LAF runtime
 
@@ -295,7 +296,8 @@ python3 -B "$BOOT" recover-codex-device --prefix "$PREFIX" \
   --dry-run
 ```
 
-Review the reported old and new device numbers and ledger digest. Only for
+Review the reported old and new device numbers, ledger digest and
+`pool_sha256` with the installation record. Only for
 `planned`, set `PLAN_SHA256` to that reviewed plan's digest and run once.
 
 ```sh
@@ -315,17 +317,39 @@ SQLite journals or migrations, legacy service state and shared resource
 policies also block it. A local check cannot prove external grants released.
 Do not clear slots, change task states or delete evidence to pass these gates.
 
+Recovery requires an existing private `leases/pool-generation.lock` with a
+nonempty schema 1 record of at most 4096 bytes. Its generation and slot count
+must match the target prefix's effective **pipeline-enabled** legacy settings.
+The default uses the copied scheduler and runner limits. The one-slot profile
+also checks its pinned input files and includes the exact bootstrap binding
+digest in the generation. Ordinary-only generations and resource admission
+policies cannot authorize recovery. Recovery cannot establish when the pool
+record was first written or prove the history of the default settings.
+
+Under the exclusive pool lock, the schema 2 plan binds `pool_sha256` to the
+record's exact bytes and file identity, including the inode and nanosecond
+timestamps. Reformatting or replacing the file invalidates a reviewed plan.
+The operator rechecks this evidence before and after linking the receipt.
+It never creates, repairs or adopts a pool generation. Older receipts without
+pool evidence cannot be upgraded.
+
 Publication links one synced private anonymous file into the runtime as
 `codex-native-recovery-<boot-id>.json` without replacing anything. This
 requires Linux `O_TMPFILE`, procfs descriptor links and directory sync.
 No binding, policy, task, existing receipt or credential is rewritten.
 After interruption keep everything stopped and inspect again with
 `--dry-run`. An identical published plan reports `already_recovered`.
-An absent receipt requires fresh review. If inspection fails or durability
-is uncertain, stop for reconciliation. Never edit or remove a receipt.
+An absent receipt requires fresh review. A failure after linking can leave
+a receipt in place. If inspection fails or durability is uncertain, stop
+for reconciliation. Never edit or remove a receipt.
 
-The executor checks the current boot's receipt, binding digest, ledger
-identity and native pair again at startup and before connecting. The ledger
+For a current-boot receipt, the pipeline daemon checks the existing generation
+under a shared lock before ordinary idle adoption can run. It retains that
+lock instead of rewriting the record. The executor checks the receipt,
+binding digest, ledger identity and native pair at startup and before
+connecting, checking the locked pool evidence on both sides of native
+verification. Changed evidence blocks receipt use. Ordinary idle adoption
+outside this recovery path remains unchanged. The ledger
 can advance during normal use. A subsequent boot with a device number
 different from the original pin requires another explicit review. An exact
 original match needs no receipt. No command here starts a service.

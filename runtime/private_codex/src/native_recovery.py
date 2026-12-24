@@ -19,6 +19,7 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2026-12-24: explicit, cold native device-number recovery.
+# Modified 2026-12-24: retain and verify existing pipeline pool evidence.
 """Only the observed device number can vary. Never rewrite a policy or ledger."""
 from contextlib import closing, ExitStack
 import fcntl
@@ -30,12 +31,15 @@ import sqlite3
 import stat
 import uuid
 
-from backend_state import FILE, file_identity, load_state, state_sha256
+from backend_state import FILE, LIMIT, file_identity, load_state, single_ordinary_settings, state_sha256
 from codex_pipeline import LEDGER_BYTES, PipelineError, digest, packed
 from common_policy import load_project_policy
 from concurrency import MAXIMUM_SESSIONS
+from experiments import safe_read
 from pipeline_policy_migration import DB, _idle, _ledger
 from private_state import _json, _private
+
+POOL = 'pool-generation.lock'
 
 
 def require(ok, code='NATIVE_RECOVERY_EVIDENCE_INVALID'):
@@ -151,16 +155,109 @@ def read_receipt(directory, boot, binding_hash):
         record = _json(raw)
         require(type(record) is dict and set(record) == {'plan', 'plan_sha256'})
         plan = record['plan']
-        require(type(plan) is dict and set(plan) == {'schema', 'binding_sha256', 'boot_id', 'device', 'idle_sha256', 'ledger'}
-                and type(plan['schema']) is int and plan['schema'] == 1 and plan['boot_id'] == boot
+        require(type(plan) is dict and set(plan) == {'schema', 'binding_sha256', 'boot_id', 'device',
+                                                    'idle_sha256', 'ledger', 'pool_sha256'}
+                and type(plan['schema']) is int and plan['schema'] == 2 and plan['boot_id'] == boot
                 and plan['binding_sha256'] == binding_hash and type(plan['device']) is int and plan['device'] > 0
                 and type(plan['ledger']) is list and len(plan['ledger']) == 2
                 and all(type(n) is int and n > 0 for n in plan['ledger'])
                 and type(plan['idle_sha256']) is str and re.fullmatch('[a-f0-9]{64}', plan['idle_sha256'])
+                and type(plan['pool_sha256']) is str and re.fullmatch('[a-f0-9]{64}', plan['pool_sha256'])
                 and digest(plan) == record['plan_sha256'] and packed(record).encode() == raw)
         return record
     finally:
         os.close(fd)
+
+
+def pipeline_settings(project, state, raw):
+    """Use the target prefix even if the operator imported another copy of scheduler."""
+    import scheduler
+    selected = state.get('scheduler')
+    if selected is not None:
+        require('profile' in selected, 'EXTERNAL_RESOURCE_STATE_UNVERIFIED')
+        value = single_ordinary_settings(selected, project, codex_pipeline=True)
+        return scheduler.bind_generation(value, raw)
+    stock = _json(safe_read(str(project), 'scheduler-config.json', LIMIT, private=True))
+    require(type(stock) is dict and 'resource_admission' not in stock, 'EXTERNAL_RESOURCE_STATE_UNVERIFIED')
+    runner = _json(safe_read(str(project), 'resource-limits.json', LIMIT, private=True))
+    require(type(runner) is dict)
+    return scheduler.validate_configuration(stock, runner_policy=runner, codex_pipeline=True)
+
+
+def existing_lock(stack, parent, name, *, shared=False):
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
+    fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+    return fd
+
+
+def pool_evidence(root, directory, leases, fd, raw, settings=None):
+    state, current = load_state(root, dir_fd=directory)
+    require(current == raw)
+    expected = pipeline_settings(root.parent.parent, state, raw)
+    require(settings is None or settings == expected, 'NATIVE_RECOVERY_POOL_MISMATCH')
+    info = os.fstat(fd)
+    require(0 < info.st_size <= 4096 and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600, 'NATIVE_RECOVERY_POOL_INVALID')
+    data = os.pread(fd, 4097, 0)
+    require(len(data) == info.st_size, 'NATIVE_RECOVERY_POOL_CHANGED')
+    try:
+        value = _json(data)
+    except (ValueError, RecursionError) as error:
+        raise PipelineError('NATIVE_RECOVERY_POOL_INVALID') from error
+    require(type(value) is dict and type(value.get('schema_version')) is int
+            and type(value.get('maximum_sessions')) is int
+            and value == {'schema_version': 1, 'generation': expected['pool_generation'],
+                          'maximum_sessions': expected['maximum_sessions']},
+            'NATIVE_RECOVERY_POOL_MISMATCH')
+    with ExitStack() as check:
+        require(os.path.samestat(os.fstat(leases), os.fstat(open_directory(check, root / 'leases')))
+                and stat.S_IMODE(os.fstat(leases).st_mode) == 0o700 and os.fstat(leases).st_uid == os.getuid()
+                and file_identity(info) == file_identity(os.fstat(fd))
+                == file_identity(os.stat(POOL, dir_fd=leases, follow_symlinks=False)),
+                'NATIVE_RECOVERY_POOL_CHANGED')
+    return digest({'identity': file_identity(info), 'sha256': hashlib.sha256(data).hexdigest()})
+
+
+def receipt_pool(stack, root, directory, leases, raw, record, settings=None):
+    fd = existing_lock(stack, leases, POOL, shared=True)
+
+    def check():
+        require(pool_evidence(root, directory, leases, fd, raw, settings) == record['plan']['pool_sha256'],
+                'NATIVE_RECOVERY_POOL_CHANGED')
+
+    check()
+    return check
+
+
+def retain_recovered_pool(stack, root, settings):
+    """Called under daemon and admission leases, before ordinary idle adoption."""
+    state, raw = load_state(root)
+    binding = (state or {}).get('codex')
+    if not binding or 'native_origin' not in binding:
+        return False
+    boot = boot_id()
+    with ExitStack() as quiet:
+        directory = open_directory(quiet, root)
+        record = read_receipt(directory, boot, state_sha256(raw))
+        if record is None:
+            for pin in (binding, binding['code_mode_host']):
+                require(file_identity(Path(pin['binary']).lstat())[0] == pin['binary_identity'][0],
+                        'NATIVE_BINARY_IDENTITY_CHANGED')
+            return False
+        # Retain just the shared generation lease for the daemon lifetime.
+        # Never open it with O_CREAT or pass it to the idle generation writer.
+        leases = open_directory(quiet, root / 'leases')
+        check = receipt_pool(stack, root, directory, leases, raw, record, settings)
+        existing_lock(quiet, directory, 'runner.lock')
+        for number in range(MAXIMUM_SESSIONS):
+            existing_lock(quiet, leases, f'slot-{number}.lock')
+        require(read_receipt(directory, boot, state_sha256(raw)) == record)
+        check()
+    return True
 
 
 def verify_executor(root, binding, raw):
@@ -171,6 +268,8 @@ def verify_executor(root, binding, raw):
         device = binding['binary_identity'][0]
         if record is not None:
             require(boot != binding['native_origin']['boot_id'] and record['plan']['device'] != device)
+            leases = open_directory(stack, root / 'leases')
+            check_pool = receipt_pool(stack, root, directory, leases, raw, record)
             device = record['plan']['device']
             # Pipeline initializes a missing DB. A recovered executor must
             # still have the same ledger, whose contents can advance normally.
@@ -182,22 +281,21 @@ def verify_executor(root, binding, raw):
         require(os.path.samestat(os.fstat(directory), os.fstat(open_directory(stack, root)))
                 and load_state(root, dir_fd=directory)[1] == raw
                 and read_receipt(directory, boot, state_sha256(raw)) == record)
+        if record is not None:
+            check_pool()
 
 
-def cold_files(stack, root, directory):
+def cold_files(stack, root, directory, raw):
     """Take existing leases only. Never create evidence of a prior daemon."""
     leases = open_directory(stack, root / 'leases')
     require(stat.S_IMODE(os.fstat(leases).st_mode) == 0o700 and os.fstat(leases).st_uid == os.getuid())
     locks = []
-    names = ['admission.lock', 'pool-generation.lock', 'pool-daemon.lock']
+    names = ['admission.lock', POOL, 'pool-daemon.lock']
     names.extend(f'slot-{i}.lock' for i in range(MAXIMUM_SESSIONS))
     for parent, name in [(directory, 'daemon.lock'), (directory, 'runner.lock')] + [(leases, n) for n in names]:
-        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
-        stack.callback(os.close, fd)
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fd = existing_lock(stack, parent, name)
+        if name == POOL:
+            pool_fd = fd
         locks.append((parent, name, fd))
 
     def snapshot():
@@ -219,6 +317,7 @@ def cold_files(stack, root, directory):
         for name in (DB, 'tasks.sqlite', FILE, 'codex-pipeline-cleanup.json'):
             _private(root / name, 8 * 1024**2)
             identities[name] = file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+        identities[POOL] = pool_evidence(root, directory, leases, pool_fd, raw)
         return identities
 
     return snapshot
@@ -283,7 +382,7 @@ def recover(root, directory, *, binding_sha256, sha256, code_mode_host_sha256, p
     boot = boot_id()
     require(boot != binding['native_origin']['boot_id'], 'NATIVE_REBOOT_REQUIRED')
     with ExitStack() as stack:
-        snapshot = cold_files(stack, root, directory)
+        snapshot = cold_files(stack, root, directory, raw)
         before = snapshot()
         try:
             ledger = idle_ledger(stack, root, binding)
@@ -291,7 +390,8 @@ def recover(root, directory, *, binding_sha256, sha256, code_mode_host_sha256, p
             raise PipelineError('NATIVE_RECOVERY_LEDGER_UNCONFIRMED') from error
         device, _ = verify_pair(binding)
         require(device > 0 and device != binding['binary_identity'][0], 'NATIVE_DEVICE_DRIFT_REQUIRED')
-        plan = {'schema': 1, 'binding_sha256': binding_sha256, 'boot_id': boot, 'device': device,
+        plan = {'schema': 2, 'binding_sha256': binding_sha256, 'boot_id': boot, 'device': device,
+                'pool_sha256': before[POOL],
                 'ledger': before[DB][:2],
                 'idle_sha256': digest({'files': before, 'ledger': ledger})}
         record = {'plan': plan, 'plan_sha256': digest(plan)}
@@ -300,7 +400,8 @@ def recover(root, directory, *, binding_sha256, sha256, code_mode_host_sha256, p
             require(prior == record, 'NATIVE_RECOVERY_RECEIPT_CONFLICT')
         result = {'status': 'already_recovered' if prior else 'planned', 'plan_sha256': digest(plan),
                   'old_device': binding['binary_identity'][0], 'new_device': device,
-                  'ledger_sha256': ledger, 'services_started': False, 'execution_ready': False}
+                  'ledger_sha256': ledger, 'pool_sha256': before[POOL],
+                  'services_started': False, 'execution_ready': False}
         if not dry_run:
             require(plan_sha256 == digest(plan), 'NATIVE_RECOVERY_PLAN_CHANGED')
         if not dry_run and prior is None:
@@ -311,8 +412,8 @@ def recover(root, directory, *, binding_sha256, sha256, code_mode_host_sha256, p
             require(os.write(fd, data) == len(data) and stat.S_IMODE(os.fstat(fd).st_mode) == 0o600)
             os.fsync(fd)
             verify_pair(binding, device)
-        require(boot_id() == boot and load_state(root, dir_fd=directory)[1] == raw and snapshot() == before
-                and read_receipt(directory, boot, binding_sha256) == prior,
+        require(boot_id() == boot and load_state(root, dir_fd=directory)[1] == raw
+                and read_receipt(directory, boot, binding_sha256) == prior and snapshot() == before,
                 'NATIVE_RECOVERY_STATE_CHANGED')
         if not dry_run and prior is None:
             os.link('/proc/self/fd/' + str(fd), receipt_name(boot), dst_dir_fd=directory, follow_symlinks=True)
