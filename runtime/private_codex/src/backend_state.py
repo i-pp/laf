@@ -23,6 +23,7 @@
 # Modified 2026-11-15: explicit schema2 operator-policy snapshot provenance.
 # Modified 2026-11-15: raw-pinned private resource scheduler policy snapshot.
 # Modified 2026-11-16: validate optional pinned native code-mode companion metadata.
+# Modified 2026-12-24: validate opt-in native filesystem and boot provenance.
 """Explicit NEW-prefix bindings. Missing marker and schema1 keep legacy behavior."""
 import hashlib
 import os
@@ -137,7 +138,7 @@ def validate_state(value,runtime,raw_size):
  if codex is not None:
   from codex_pipeline import validate_policy
   fields={'binary','binary_sha256','binary_identity','policy'}
-  if (type(codex) is not dict or not fields<=set(codex) or set(codex)-fields-{'policy_source','code_mode_host'}
+  if (type(codex) is not dict or not fields<=set(codex) or set(codex)-fields-{'policy_source','code_mode_host','native_origin'}
       or not _absolute(codex['binary']) or type(codex['binary_sha256']) is not str
       or not re.fullmatch('[a-f0-9]{64}',codex['binary_sha256'])
       or type(codex['binary_identity']) is not list or len(codex['binary_identity'])!=7
@@ -159,8 +160,11 @@ def validate_state(value,runtime,raw_size):
        or not host['binary_identity'][3]&0o111 or not stat.S_ISREG(host['binary_identity'][3])
        or not 4<=host['binary_identity'][4]<=512*1024**2):
     raise ValueError('Invalid pinned native code-mode host')
+  if 'native_origin' in codex:
+   from native_recovery import validate_origin
+   validate_origin(codex)
   if policy['schema']==1:
-   if (set(codex)-{'code_mode_host'}!=fields or policy['concurrency']!=1
+   if (set(codex)-{'code_mode_host','native_origin'}!=fields or policy['concurrency']!=1
        or policy['workspaces']!={'default':str(prefix/'workspace')}):
     raise ValueError('Invalid bounded canary scope')
   else:

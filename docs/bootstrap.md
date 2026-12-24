@@ -23,6 +23,8 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 -->
 
 <!-- Modified 2026-11-22: confirm the Codex model ID before the first binding. -->
+<!-- Modified 2026-12-24: document opt-in cold native device recovery. -->
+<!-- Modified 2026-12-24: describe the retained pipeline pool generation requirement. -->
 
 # Prepare a new private LAF runtime
 
@@ -121,6 +123,8 @@ configuration before starting the daemon or using Router receipts. Existing
 bindings cannot be changed or rebound in place. A used runtime, database,
 cleanup marker, daemon/runner lock or existing receipt is never adopted, even
 if it appears idle. Use a new prefix instead of deleting retained evidence.
+For a future Linux device-number change, read [cold native device
+recovery](#cold-native-device-recovery) before the first Codex binding.
 
 ### Existing owner Router
 
@@ -252,6 +256,114 @@ The existing pipeline enforces read-only sandboxing and on-request approvals.
 Its finite schema1 HostGateway policy has concurrency1, four thread records,
 sixteen task records and a120s turn budget. This does not change ordinary
 `maximum_sessions=8`, claim eight Codex turns, or establish provider quota.
+
+#### Cold native device recovery
+
+This is an opt-in procedure for an already used, stopped prefix. It requires
+the new bootstrap and executor from the start. During initial setup, add
+`--pin-native-filesystem` to both `configure-codex` commands above. Select
+both trusted ELFs. Save the two independent trusted digests and the final
+`binding_sha256` printed after the last backend configuration outside the
+prefix. The digest covers the entire raw binding, including other backends.
+Keep it with the reviewed installation record.
+
+Only `configure-codex` accepts `--pin-native-filesystem`. For one ordinary
+slot, use `prepare --single-ordinary-slot` on a new prefix, then follow the
+separate native snapshot and `configure-codex` steps above. This selects
+the integrated profile. `prepare --first-roundtrip` binds Codex during
+preparation and cannot record the origin. You cannot add it afterward.
+
+The option records the kernel boot ID and a shared, nonzero 128-bit
+filesystem UUID from Linux `FS_IOC_GETFSUUID` on both open files. Each file
+must have a single link and protected ancestry. Unsupported filesystems
+refuse. A UUID cannot distinguish cloned filesystems with duplicate UUIDs.
+Use only a trusted host and private storage with unique UUIDs. The owner,
+kernel, mount configuration and installed source remain trusted. The local
+receipt is an owner record, not a signature or a defense against a malicious
+owner replacing files between verification and execution.
+
+After a reboot, use the following procedure only when both device numbers
+changed together and you can independently confirm the same installation.
+Stop clients, services and workers first. Leave all files and permissions
+intact. Use the saved values, never freshly calculated replacement pins.
+
+```sh
+BOOT="$PREFIX/runtime/integration/laf_bootstrap.py"
+python3 -B "$BOOT" recover-codex-device --prefix "$PREFIX" \
+  --binding-sha256 "${BINDING_SHA256:?Trusted final binding digest required}" \
+  --sha256 "${NATIVE_SHA256:?Trusted main digest required}" \
+  --code-mode-host-sha256 "${CODE_MODE_HOST_SHA256:?Trusted helper digest required}" \
+  --dry-run
+```
+
+Review the reported old and new device numbers, ledger digest and
+`pool_sha256` with the installation record. Only for
+`planned`, set `PLAN_SHA256` to that reviewed plan's digest and run once.
+
+```sh
+python3 -B "$BOOT" recover-codex-device --prefix "$PREFIX" \
+  --binding-sha256 "$BINDING_SHA256" --sha256 "$NATIVE_SHA256" \
+  --code-mode-host-sha256 "$CODE_MODE_HOST_SHA256" \
+  --plan-sha256 "${PLAN_SHA256:?Reviewed plan digest required}"
+```
+
+The original paths, UUID, inode, UID, mode, size, nanosecond mtime and ctime,
+ELF headers and both hashes must match. The operator takes the prefix,
+daemon, runner, pool and every physical slot lock. It requires the original
+policy hash, a released cleanup marker, terminal pipeline tasks, settled
+operations, reconciled threads and an empty ordinary task and dispatch
+history. Queued, held and uncertain work blocks recovery. Missing evidence,
+SQLite journals or migrations, legacy service state and shared resource
+policies also block it. A local check cannot prove external grants released.
+Do not clear slots, change task states or delete evidence to pass these gates.
+
+Recovery requires an existing private `leases/pool-generation.lock` with a
+nonempty schema 1 record of at most 4096 bytes. Its generation and slot count
+must match the target prefix's effective **pipeline-enabled** legacy settings.
+The default uses the copied scheduler and runner limits. The one-slot profile
+also checks its pinned input files and includes the exact bootstrap binding
+digest in the generation. Ordinary-only generations and resource admission
+policies cannot authorize recovery. Recovery cannot establish when the pool
+record was first written or prove the history of the default settings.
+
+Under the exclusive pool lock, the schema 2 plan binds `pool_sha256` to the
+record's exact bytes and file identity, including the inode and nanosecond
+timestamps. Reformatting or replacing the file invalidates a reviewed plan.
+The operator rechecks this evidence before and after linking the receipt.
+It never creates, repairs or adopts a pool generation. Older receipts without
+pool evidence cannot be upgraded.
+
+Publication links one synced private anonymous file into the runtime as
+`codex-native-recovery-<boot-id>.json` without replacing anything. This
+requires Linux `O_TMPFILE`, procfs descriptor links and directory sync.
+No binding, policy, task, existing receipt or credential is rewritten.
+After interruption keep everything stopped and inspect again with
+`--dry-run`. An identical published plan reports `already_recovered`.
+An absent receipt requires fresh review. A failure after linking can leave
+a receipt in place. If inspection fails or durability is uncertain, stop
+for reconciliation. Never edit or remove a receipt.
+
+For a current-boot receipt, the pipeline daemon checks the existing generation
+under a shared lock before ordinary idle adoption can run. It retains that
+lock instead of rewriting the record. The executor checks the receipt,
+binding digest, ledger identity and native pair at startup and before
+connecting, checking the locked pool evidence on both sides of native
+verification. Changed evidence blocks receipt use. Ordinary idle adoption
+outside this recovery path remains unchanged. The ledger
+can advance during normal use. A subsequent boot with a device number
+different from the original pin requires another explicit review. An exact
+original match needs no receipt. No command here starts a service.
+
+**Legacy migration boundary.** An older binding lacks trusted pre-reboot
+filesystem and boot evidence. Even matching hashes cannot reconstruct it.
+Exact legacy matches continue to work. For drift, preserve the old prefix
+offline and prepare a separate new prefix with the opt-in binding. Do not
+copy old databases, reissue pending requests or install a newer executor
+over an old prefix. Retaining legacy history in a runnable prefix would
+require a separately reviewed migration with independent pre-reboot evidence,
+an idle-state check, an explicit mapping of old and new policy and receipt
+identities, and crash-safe commit and rollback. This command does not perform
+that migration.
 
 ### Optional single ordinary slot on a new prefix
 
