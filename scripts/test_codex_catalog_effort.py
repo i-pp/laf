@@ -23,6 +23,7 @@
 # LAF OAuth ownership, isolated temporary runtime anchors and no-effect fakes.
 # Project-authored canonical feature-only adaptation; see SOURCE_ORIGIN.md.
 # Modified 2026-12-02: test per-operation capability refusal and version-neutral initialization.
+# Modified 2026-12-24: check interrupted history across pipeline reopen and idle cleanup.
 
 """Provider catalog, immutable selection and full-wire regressions, entirely offline.
 
@@ -259,6 +260,39 @@ class PipelineTests(unittest.TestCase):
         turn.update(status=status, items=[{'type': 'agentMessage', 'id': 'answer', 'text': answer}])
         self.peer.threads[remote]['status'] = {'type': 'idle'}
         if notify: self.peer.client.receive({'method': 'turn/completed', 'params': {'threadId': remote, 'turn': copy.deepcopy(turn)}})
+
+    def test_reopen_keeps_stopped_slot_until_dated_interrupted_history(self):
+        thread = self.start()
+        task = self.submit(thread)['id']
+        self.assertEqual(self.pipeline.cancel(task, 'stop')['status'], 'STOP_REQUESTED')
+        self.complete(thread, status='interrupted', notify=False)
+        self.assertEqual(self.pipeline.refresh(task)['state'], 'STOP_REQUESTED')
+
+        self.pipeline = self.new_pipeline()
+        self.now += self.policy['timeout_seconds'] + 1
+        self.pipeline.tick()
+        self.assertEqual(self.submit(thread)['id'], task)
+        self.assertTrue(self.pipeline.cancel(task, 'stop')['duplicate'])
+        with self.assertRaisesRegex(PipelineError, 'STOP_ALREADY_REQUESTED'):
+            self.pipeline.cancel(task, 'second-stop')
+        state = self.pipeline._mutate(lambda s: copy.deepcopy(s))
+        self.assertEqual(state['tasks'][task]['state'], 'STOP_REQUESTED')
+        self.assertIs(state['tasks'][task]['stop_sent'], True)
+        self.assertEqual(state['threads'][thread]['active_task'], task)
+        self.assertEqual(self.pipeline.capacity(state)['available_execution_slots'], 0)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+
+        remote = state['threads'][thread]['remote_id']
+        self.peer.threads[remote]['turns'][-1]['completedAt'] = self.now
+        self.pipeline.tick()
+        self.pipeline.tick()
+        state = self.pipeline._mutate(lambda s: copy.deepcopy(s))
+        self.assertEqual(state['tasks'][task]['state'], 'CANCELLED')
+        self.assertIsNone(state['threads'][thread]['active_task'])
+        self.assertEqual(self.pipeline.capacity(state)['available_execution_slots'], 1)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
 
     def test_models_list_has_same_authenticated_metadata_prerequisite_as_capabilities(self):
         from local_principal import OAuthPrincipal
@@ -880,6 +914,35 @@ class GatewayTests(unittest.TestCase):
         with lease(self.root / 'runner.lock', shared=True): pass
         self.peer.failure.pop('model/list')
         self.assertEqual(self.call('models_list')['models'][0]['model'], 'offline-model')
+
+    def idle_after_interruption(self, completed_at):
+        thread = self.start()
+        task = self.submit(thread)['id']
+        pipeline = self.gateway.pipeline
+        remote = pipeline._mutate(lambda s: s['threads'][thread]['remote_id'])
+        turn = self.peer.threads[remote]['turns'][-1]
+        turn.update(status='interrupted', completedAt=completed_at)
+        self.gateway.protocol.receive({'method': 'turn/completed', 'params': {
+            'threadId': remote, 'turn': copy.deepcopy(turn)}})
+        self.assertEqual(pipeline._mutate(lambda s: s['tasks'][task]['state']), 'CANCELLED')
+        reads = self.peer.count('thread/read')
+        self.gateway.release_idle()
+        self.assertEqual(self.peer.count('thread/read'), reads + 1)
+        self.assertTrue(self.transports[-1].closed)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 0)
+        return pipeline._mutate(lambda s: dict(s['threads'][thread]))
+
+    def test_idle_rejects_undated_interrupted_history_after_live_cancellation(self):
+        thread = self.idle_after_interruption(None)
+        self.assertIs(thread['history_verified'], False)
+        self.assertEqual(thread['native_context_state'], 'HISTORY_UNKNOWN')
+        self.assertTrue(self.gateway.failed)
+
+    def test_idle_verifies_dated_interrupted_history_after_live_cancellation(self):
+        thread = self.idle_after_interruption(1010)
+        self.assertIs(thread['history_verified'], True)
+        self.assertFalse(self.gateway.failed)
 
     def test_models_list_reserves_metadata_budget_closes_fake_and_rediscovers(self):
         self.busy = True

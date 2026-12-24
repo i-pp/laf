@@ -214,6 +214,7 @@ class PipelineAdmission:
 
     def reap(self):
         """Correlated provider history or definitive pre-turn failure only."""
+        from codex_pipeline import history_corroborates_status
         if not self.flush_feedback():return
         state = self.gateway.pipeline._mutate(lambda s: json.loads(json.dumps(s)))
         with closing(Ledger(self.policy)) as ledger:
@@ -242,7 +243,7 @@ class PipelineAdmission:
                         reply = self.gateway.rpc('thread/read', {'threadId': thread['remote_id'], 'includeTurns': True}, timeout=1)['thread']
                         expected = {'COMPLETED': 'completed', 'FAILED': 'failed', 'CANCELLED': 'interrupted'}
                         terminal=next((turn for turn in reply.get('turns',[]) if turn.get('id')==task['remote_turn']
-                            and turn.get('status')==expected[task['state']]),None)
+                            and history_corroborates_status(turn, expected[task['state']])),None)
                         ended=reply.get('id')==thread['remote_id'] and terminal is not None
                         if ended:
                             def stage(s):

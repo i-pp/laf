@@ -107,6 +107,26 @@ class TerminalFeedback(unittest.TestCase):
   result=self.p.refresh(self.task);self.assertEqual(result['state'],'FAILED');self.f.gate.reap()
   self.assertEqual(self.phase(),'RELEASED');self.assertTrue(self.feedback()['blocked']);self.refused(self.next_task())
   self.assertEqual(len(self.receipts()),1);self.assert_no_native()
+ def test_undated_interrupted_history_does_not_release_legacy_cancelled(self):
+  self.bind(state='CANCELLED')
+  turn=self.history['thread']['turns'][0]
+  turn.update(status='interrupted',completedAt=None,error=None)
+  def releases():
+   with closing(Ledger(self.f.p)) as ledger:
+    return ledger.db.execute("SELECT COUNT(*) FROM resource_reconciliations WHERE json_extract(evidence,'$.kind')='pipeline_terminal'").fetchone()[0]
+  before=releases()
+  for _ in range(2):
+   self.f.gate.reap()
+   self.assertEqual(self.phase(),'HELD')
+   self.assertEqual(releases(),before)
+   self.assertFalse(self.receipts())
+  turn['completedAt']=1001
+  for _ in range(2):self.f.gate.reap()
+  self.assertEqual(self.phase(),'RELEASED')
+  self.assertEqual(releases(),before+1)
+  self.assertFalse(self.receipts())
+  self.assert_no_native()
+
  def test_direct_terminal_reap_persists_restriction_before_release(self):
   self.bind(state='FAILED');self.f.gate.reap()
   self.assertEqual(self.phase(),'RELEASED');self.assertTrue(self.feedback()['blocked']);self.refused(self.next_task())
