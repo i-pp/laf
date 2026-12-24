@@ -49,7 +49,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / 'runtime/private_codex/src'))
 from codex_app_protocol import (ProtocolClient, ProtocolError, ProtocolUnknown, RpcError,
     _FIELDS, METHOD_SCHEMAS)
-from codex_pipeline import Pipeline, PipelineError, build_pipeline, validate_arguments, digest
+from codex_pipeline import Pipeline, PipelineError, build_pipeline, validate_arguments, digest, COMPLETION_RESERVE
 from codex_host import HostGateway, DaemonPipelineProxy
 from concurrency import lease
 from daemon import Daemon
@@ -334,6 +334,480 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(transport.close)
         self.assertEqual(pipeline.capabilities()['catalog']['status'],'observed')
         self.assertEqual(self.peer.count('turn/start'),0)
+
+# Modified 2026-12-24: drive progress and deadlines through the synthetic wire and ledger.
+class ProgressTests(unittest.TestCase):
+    tearDown = PipelineTests.tearDown
+    new_pipeline = PipelineTests.new_pipeline
+    call = PipelineTests.call
+    start = PipelineTests.start
+
+    def setUp(self):
+        PipelineTests.setUp(self)
+        self.thread = self.start()
+        self.args = dict(thread_id=self.thread, prompt='Return exactly OK', request_key='submit')
+        self.items = [
+            {'type': 'agentMessage', 'phase': 'commentary', 'text': 'private-note' * 500},
+            {'type': 'agentMessage', 'phase': 'future', 'text': 'private-new-phase'},
+            {'type': 'commandExecution', 'command': 'private-command'},
+            {'type': 'agentMessage', 'text': 'ambiguous'},
+            {'type': 'agentMessage', 'phase': 'final_answer', 'text': 'OK'}]
+
+    def submit(self, **options):
+        self.task = self.call('task_submit', **self.args, **options)['id']
+        self.remote = self.peer.threads['remote-0']['turns'][0]
+
+    def read(self):
+        return self.call('task_get', task_id=self.task)
+
+    def ledger(self):
+        return self.pipeline._mutate(lambda s: json.dumps(s))
+
+    def item(self, ident, method='item/started', kind='commandExecution', turn='turn-0', **fields):
+        self.peer.client.receive({'method': method, 'params': {'threadId': 'remote-0', 'turnId': turn,
+            'item': {'type': kind, 'id': ident, **fields}}})
+
+    def terminal(self, items):
+        self.peer.client.receive({'method': 'turn/completed', 'params': {'threadId': 'remote-0',
+            'turn': {'id': 'turn-0', 'status': 'completed', 'items': items}}})
+
+    def assert_exact(self):
+        view = self.read()
+        self.assertEqual((view['state'], view['answer'], view['answer_phase']), ('COMPLETED', 'OK', 'final_answer'))
+        self.assertFalse(view['answer_truncated'])
+        self.assertNotIn('private-', self.ledger())
+
+    def assert_progress_dispatch(self, task_id, *, direct, idle):
+        sent, = [p for method, p in self.peer.calls if method == 'turn/start']
+        prompt = self.args['prompt']
+        instruction = (
+            'For this task, provide brief progress updates in commentary at meaningful milestones during long-running work. '
+            'Keep progress separate from the final answer. Preserve the requested final-answer format exactly. '
+            'Do not disclose private reasoning, credentials, or tool payloads.')
+        self.assertEqual(sent['input'], [{'type': 'text', 'text': prompt, 'text_elements': []},
+                                         {'type': 'text', 'text': instruction, 'text_elements': []}])
+        self.assertEqual((sent['approvalPolicy'], sent['approvalsReviewer'], sent['sandboxPolicy']),
+                         ('on-request', 'user', {'type': 'readOnly'}))
+        ledger = json.loads(self.ledger())
+        task = ledger['tasks'][task_id]
+        self.assertEqual((task['prompt'], task['prompt_sha256']), (prompt, digest(prompt)))
+        self.assertNotIn(instruction, self.ledger())
+        intent = [self.thread, prompt, None, direct, {'report_progress': True, 'idle_timeout_seconds': idle}]
+        self.assertEqual(ledger['ops']['submit']['fingerprint'], digest(['input', intent]))
+
+    def test_default_exact_prompt_live_answer_and_legacy_fingerprint(self):
+        self.submit()
+        sent, = [p for method, p in self.peer.calls if method == 'turn/start']
+        self.assertEqual(sent['input'], [{'type': 'text', 'text': self.args['prompt'], 'text_elements': []}])
+        self.assertEqual((sent['approvalPolicy'], sent['approvalsReviewer']), ('on-request', 'user'))
+        self.assertEqual(self.pipeline._mutate(lambda s: s['ops']['submit']['fingerprint']),
+                         digest(['input', [self.thread, self.args['prompt'], None, True]]))
+        self.item('private-id', kind='agentMessage', phase='commentary', text='private-note')
+        self.assertNotIn('progress', self.read())
+        self.assertNotIn('idle_deadline', self.read())
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def test_explicit_false_uses_original_prompt_and_omitted_request_identity(self):
+        self.submit(report_progress=False)
+        self.pipeline = self.new_pipeline()
+        self.assertEqual(self.call('task_submit', **self.args)['id'], self.task)
+        sent, = [p for method, p in self.peer.calls if method == 'turn/start']
+        self.assertEqual(sent['input'], [{'type': 'text', 'text': self.args['prompt'], 'text_elements': []}])
+        self.item('ignored')
+        self.assertNotIn('progress', self.read())
+
+    def test_direct_progress_instruction_preserves_exact_final_and_hard_deadline(self):
+        self.submit(report_progress=True)
+        self.assert_progress_dispatch(self.task, direct=True, idle=None)
+        self.assertEqual(self.read()['deadline'], 1120)
+        self.assertNotIn('idle_deadline', self.read())
+        self.item('note', 'item/completed', kind='agentMessage', phase='commentary', text='private-note')
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def test_history_prefer_final_after_restart(self):
+        self.submit(report_progress=True)
+        self.remote.update(status='completed', items=self.items)
+        self.pipeline = self.new_pipeline()
+        self.assert_exact()
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_terminal_ack_bounds_only_the_final_at_a_utf8_boundary(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                items = self.items[:-1] + [{**self.items[-1], 'text': 'a' * 4095 + chr(0x3042)}]
+                result['result']['turn'].update(status='completed', items=items)
+            return result
+        self.peer.client.exchange = exchange
+        self.submit()
+        view = self.read()
+        self.assertEqual(view['answer'], 'a' * 4095)
+        self.assertTrue(view['answer_truncated'])
+        self.assertNotIn('private-', self.ledger())
+
+    def test_foreign_preack_saturation_leaves_capacity_for_bound_progress(self):
+        counts = []
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                for i in range(128):
+                    self.item(f'private-{i}', turn='prior')
+                self.item('private-0', turn='prior')  # Duplicate, no new identity lost.
+                self.item('private-0', 'item/completed', turn='prior')
+                self.item('private-invalid', kind='agentMessage', phase='final_answer')
+                task = json.loads(self.ledger())['tasks'][request['params']['clientUserMessageId']]
+                counts.append(len(task['progress_items']))
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.assertEqual(counts, [128])
+        self.pipeline = self.new_pipeline()
+        self.assertEqual(json.loads(self.ledger())['tasks'][self.task]['progress_items'], {})
+        self.assertNotIn('progress', self.read())
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.now += 4
+        self.item('private-0')
+        self.assertEqual(self.read()['progress'], {'category': 'commandExecution', 'at': 1004})
+        self.assertEqual(self.read()['idle_deadline'], 1014)
+        self.assertNotIn('private-', self.ledger())
+
+    def test_foreign_saturation_then_dropped_matching_start_cannot_renew_after_restart(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.now = 1001
+                for i in range(128):
+                    self.item(f'private-{i}', turn='prior')
+                self.now = 1002
+                self.item('private-X', command='private-command')
+                self.now = 1003
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.assertEqual(self.read()['state'], 'RUNNING')
+        self.pipeline = self.new_pipeline()
+        self.now = 1008
+        self.item('private-X', command='private-command')
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.item('private-new')
+        view = self.read()
+        self.assertNotIn('progress', view)
+        self.assertNotIn('progress_items', view)
+        self.assertEqual((view['idle_deadline'], view['deadline']), (1010, 1120))
+        self.assertNotIn('private-', self.ledger())
+        self.now = 1010
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['state'], 'STOP_REQUESTED')
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def check_preack_reserve_drop(self, method):
+        sizes = []
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                if method == 'item/completed':
+                    self.item('private-X')
+                before = self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+                # No byte is available for a new marker, even on the first item.
+                with patch('codex_pipeline.LEDGER_BYTES', before + COMPLETION_RESERVE):
+                    self.item('private-X', method, output='private-output')
+                    after = self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+                sizes.append((before, after))
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        (before, after), = sizes
+        self.assertLessEqual(after, before)
+        self.pipeline = self.new_pipeline()
+        self.now += 8
+        self.item('private-X', method, output='private-output')
+        view = self.read()
+        self.assertEqual((view['state'], view['idle_deadline'], view['deadline']), ('RUNNING', 1010, 1120))
+        self.assertNotIn('progress', view)
+        self.assertNotIn('private-', self.ledger())
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_preack_reserve_drops_first_identity_without_growing_ledger(self):
+        self.check_preack_reserve_drop('item/started')
+
+    def test_preack_reserve_drops_completion_of_recorded_start(self):
+        self.check_preack_reserve_drop('item/completed')
+
+    def check_bound_reserve_drop(self, method):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        if method == 'item/completed':
+            self.now = 1001
+            self.item('private-X')
+            self.assertEqual(self.read()['idle_deadline'], 1011)
+        before = self.read()
+        self.assertEqual(before['state'], 'RUNNING')
+        self.now = 1002
+        used = self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+        with patch('codex_pipeline.LEDGER_BYTES', used + COMPLETION_RESERVE):
+            self.item('private-X', method)
+            self.assertEqual(self.read(), before)
+        # Restoring headroom models another task freeing its replay index.
+        for now in (1004, 1008):
+            if now == 1008:
+                self.pipeline = self.new_pipeline()
+            self.now = now
+            self.item('private-X', method)
+            self.assertEqual(self.read(), before)
+            self.item('private-new')
+            self.assertEqual(self.read(), before)
+            self.assertNotIn('progress_items', json.loads(self.ledger())['tasks'][self.task])
+        self.assertNotIn('private-', self.ledger())
+
+    def test_bound_reserve_drops_start_across_recovery_and_restart(self):
+        self.check_bound_reserve_drop('item/started')
+
+    def test_bound_reserve_drops_completion_across_recovery_and_restart(self):
+        self.check_bound_reserve_drop('item/completed')
+
+    def test_no_room_for_progress_index_at_dispatch_fails_closed(self):
+        # Schema 1 allows dispatch even when the progress budget is exhausted.
+        with patch('codex_pipeline.LEDGER_BYTES', COMPLETION_RESERVE):
+            self.submit(report_progress=True, idle_timeout_seconds=10)
+            self.assertNotIn('progress_items', json.loads(self.ledger())['tasks'][self.task])
+        self.pipeline = self.new_pipeline()
+        self.now += 4
+        self.item('private-X')
+        view = self.read()
+        self.assertEqual((view['state'], view['idle_deadline']), ('RUNNING', 1010))
+        self.assertNotIn('progress', view)
+
+    def test_preack_start_replay_after_binding_does_not_reset_silence(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.now += 2
+                self.item('private-id')
+                self.item('private-id', 'item/completed', turn='prior')
+                self.item('private-done', 'item/completed')
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.pipeline = self.new_pipeline()
+        self.now += 2
+        self.item('private-id')
+        self.item('private-done', 'item/completed')
+        self.assertNotIn('progress', self.read())
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.item('private-id', 'item/completed')
+        self.assertEqual(self.read()['idle_deadline'], 1014)
+        self.assertNotIn('private-', self.ledger())
+
+    def test_preack_compaction_filters_before_byte_limit_and_ignores_unbound_items(self):
+        snapshots = []
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.now += 4
+                self.item('private-id')
+                self.terminal(self.items)
+                snapshots.append(self.ledger())
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.assertEqual(len(snapshots), 1)
+        self.assertNotIn('private-', snapshots[0])
+        self.assertNotIn('progress', self.read())
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.assert_exact()
+
+    def test_unphased_legacy_answer_remains_unknown_and_ordered(self):
+        self.submit()
+        self.terminal(self.items[:3] + [{'type': 'agentMessage', 'text': 'first'},
+                                       {'type': 'agentMessage', 'phase': None, 'text': 'last'}])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase']), ('first\nlast', 'unknown'))
+        self.assertNotIn('private-', self.ledger())
+
+    def test_only_commentary_or_unsupported_phase_is_not_an_answer(self):
+        self.submit()
+        self.terminal(self.items[:3])
+        self.assertEqual(self.read()['answer'], '')
+        self.assertNotIn('private-', self.ledger())
+
+    def test_store_queue_opt_in_is_immutable_and_idle_starts_at_dispatch(self):
+        options = dict(report_progress=True, idle_timeout_seconds=10)
+        task = self.call('chat_store', **self.args, **options)
+        self.assertNotIn('idle_deadline', task)
+        self.assertEqual(self.call('chat_store', **self.args, **options)['id'], task['id'])
+        for change in ({}, {'report_progress': True}, {**options, 'idle_timeout_seconds': 20}):
+            with self.assertRaisesRegex(PipelineError, 'REQUEST_KEY_CONFLICT'):
+                self.call('chat_store', **self.args, **change)
+        self.pipeline = self.new_pipeline()
+        self.call('chat_queue', task_id=task['id'], request_key='queue')
+        self.assertEqual(self.peer.count('turn/start'), 0)
+        self.pipeline = self.new_pipeline()
+        self.now += 500
+        self.call('pipeline_tick')
+        self.assert_progress_dispatch(task['id'], direct=False, idle=10)
+        resume, = [p for method, p in self.peer.calls if method == 'thread/resume']
+        self.assertEqual(resume['developerInstructions'], self.pipeline.instructions)
+        self.assertEqual(self.call('task_get', task_id=task['id'])['idle_deadline'], 1510)
+        self.assertEqual(self.call('task_get', task_id=task['id'])['deadline'], 1620)
+
+    def test_invalid_options_rejected_before_discovery(self):
+        before = len(self.peer.calls)
+        for options in [{'report_progress': 1}, {'idle_timeout_seconds': 1},
+                        *[dict(report_progress=True, idle_timeout_seconds=v)
+                          for v in (None, True, 1.5, '10', 0, -1, 120, 121, 1800)]]:
+            with self.subTest(options=options), self.assertRaises(PipelineError):
+                self.call('task_submit', **self.args, **options)
+        self.assertEqual(len(self.peer.calls), before)
+        self.assertFalse(self.pipeline._mutate(lambda s: s['tasks']))
+
+    def test_only_new_lifecycle_edges_advance_even_across_restart(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.now += 4
+        self.item('private-id', command='private-command', actions=['private-action'])
+        self.assertEqual(self.read()['progress'], {'category': 'commandExecution', 'at': 1004})
+        self.now += 3
+        self.pipeline = self.new_pipeline()
+        self.item('private-id', command='changed')
+        self.item('private-id', 'item/completed', kind='fileChange')
+        self.assertEqual(self.read()['idle_deadline'], 1014)
+        self.item('private-id', 'item/completed', output='private-output')
+        self.now += 5
+        self.pipeline = self.new_pipeline()
+        self.item('private-id', 'item/completed')
+        self.item('private-id')
+        self.assertEqual(self.read()['idle_deadline'], 1017)
+        self.assertNotIn('progress_items', self.read())
+        self.assertNotIn('progress_items', repr(self.call('threads_list')))
+        self.assertNotIn('private-', self.ledger())
+        self.now = 1017
+        self.item('too-late')
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['state'], 'STOP_REQUESTED')
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_reads_history_deltas_foreign_and_malformed_items_cannot_refresh(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.now += 8
+        self.remote['items'] = [{'type': 'commandExecution', 'id': 'history-only'}]
+        self.call('pipeline_tick')
+        self.item('delta', 'item/agentMessage/delta')
+        self.item('other', kind='unrecognized')
+        self.item('answer', kind='agentMessage', phase='final_answer')
+        self.item('unknown', kind='agentMessage')
+        for ident in (None, [], '', 'a' * 161):
+            self.item(ident)
+        params = {'threadId': 'remote-0', 'turnId': 'turn-0', 'item': {'type': 'fileChange', 'id': 'other'}}
+        for override in ({'threadId': 'foreign'}, {'turnId': 'prior'}, {'turnId': None}, {'item': []}):
+            self.peer.client.receive({'method': 'item/started', 'params': {**params, **override}})
+        self.peer.client.receive({'id': 9, 'method': 'item/started', 'params': params})
+        self.assertNotIn('progress', self.read())
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.now = 1010
+        self.call('pipeline_tick')
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+
+    def test_progress_without_idle_cutoff_and_bounded_non_evicting_identity(self):
+        self.submit(report_progress=True)
+        self.now += 80
+        with patch('codex_pipeline.MAX_PROGRESS_ITEMS', 2):
+            self.item('private-id', 'item/completed', kind='agentMessage', phase='commentary', text='private-text')
+            self.assertEqual(self.read()['progress'], {'category': 'commentary', 'at': 1080})
+            self.item('private-tool', kind='mcpToolCall', arguments={'value': 'private-action'})
+            self.now += 30
+            used = self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+            with patch('codex_pipeline.LEDGER_BYTES', used + COMPLETION_RESERVE):
+                self.item('overflow')
+            self.item('overflow')
+            self.item('private-id')
+            self.assertEqual(self.read()['progress'], {'category': 'mcpToolCall', 'at': 1080})
+            self.item('private-tool', 'item/completed', kind='mcpToolCall')
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['progress'], {'category': 'mcpToolCall', 'at': 1110})
+        self.assertNotIn('idle_deadline', self.read())
+        self.assertNotIn('private-', self.ledger())
+        self.assertEqual(self.peer.count('turn/interrupt'), 0)
+
+    def test_hard_deadline_caps_continued_progress_and_late_completion(self):
+        self.submit(report_progress=True, idle_timeout_seconds=90)
+        self.now += 80
+        self.item('first')
+        self.now += 39
+        self.item('second')
+        self.assertEqual((self.read()['deadline'], self.read()['idle_deadline']), (1120, 1120))
+        self.now += 1
+        self.item('late')
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['progress']['at'], 1119)
+        self.assertEqual(self.read()['state'], 'STOP_REQUESTED')
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def test_approval_wait_preserves_hard_timeout_only(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.now += 8
+        self.peer.client.receive({'id': 1, 'method': 'item/commandExecution/requestApproval',
+                                  'params': {'threadId': 'remote-0', 'turnId': 'turn-0'}})
+        self.item('ignored')
+        self.now += 20
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['state'], 'WAITING_APPROVAL')
+        self.assertNotIn('progress', self.read())
+        self.assertEqual(self.read()['idle_deadline'], 1010)
+        self.assertEqual(self.peer.count('turn/interrupt'), 0)
+        self.now = 1120
+        self.call('pipeline_tick')
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+
+    def test_cancel_restart_holds_until_terminal_no_duplicate_dispatch(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.item('one')
+        self.call('task_submit', **{**self.args, 'request_key': 'next'})
+        cancel = dict(task_id=self.task, request_key='stop')
+        self.assertFalse(self.call('task_cancel', **cancel)['stop_confirmed'])
+        self.now += 5
+        self.item('one', 'item/completed')
+        self.pipeline = self.new_pipeline()
+        self.assertTrue(self.call('task_cancel', **cancel)['duplicate'])
+        self.now += 120
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['progress']['at'], 1000)
+        self.assertEqual(self.read()['state'], 'STOP_REQUESTED')
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
+        self.remote.update(status='interrupted')
+        self.call('pipeline_tick')
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.remote.update(completedAt=self.now)
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['state'], 'CANCELLED')
+        self.assertEqual(self.peer.count('turn/start'), 2)
+
+    def test_lost_ack_cannot_bind_via_activity_or_replay_after_restart(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.item('unbound')
+                raise TimeoutError('synthetic lost acknowledgement')
+            return result
+        self.peer.client.exchange = exchange
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.pipeline = self.new_pipeline()
+        self.now += 4
+        self.item('unbound-again')
+        self.assertNotIn('progress', self.read())
+        self.now += 120
+        self.call('pipeline_tick')
+        self.assertEqual(self.read()['state'], 'UNKNOWN')
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+        self.assertEqual(self.peer.count('turn/interrupt'), 0)
+
 
 class CatalogEffortTests(unittest.TestCase):
     setUp = PipelineTests.setUp
@@ -1595,6 +2069,16 @@ class OAuthPersistedBlockerTests(unittest.TestCase):
         self.assert_owner_access(task['id'], thread)
         self.assertEqual(self.peer.count('turn/start'), 0)
         self.assertEqual(self.peer.count('turn/interrupt'), 0)
+
+    def test_progress_options_are_part_of_blocked_input_proof(self):
+        thread = self.compose()
+        args = dict(self.arguments(thread), report_progress=True, idle_timeout_seconds=10)
+        task = self.source.dispatch('codex_task_submit', args)
+        proof = self.outbox.source_blocked_input_matches
+        self.assertTrue(proof('codex_task_submit', args, task))
+        self.assertFalse(proof('codex_task_submit', self.arguments(thread), task))
+        self.assertFalse(proof('codex_task_submit', {**args, 'idle_timeout_seconds': 11}, task))
+        self.assertEqual(self.peer.count('turn/start'), 0)
 
     def test_other_definitive_pre_turn_blockers_preserve_owner_access(self):
         thread = self.compose()

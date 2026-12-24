@@ -24,6 +24,50 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 # Source changes
 
+## Unreleased: optional Codex task progress (2026-12-24)
+
+On `codex_chat_store` or `codex_task_submit`, set `report_progress` to
+`true` to see the latest item category and local receipt time in
+`progress` on task reads. At dispatch, this adds a second text item asking
+for brief milestone updates in commentary, separate from the exact final
+answer. Updates are best-effort. Omitting the option or setting it to
+`false` sends only the original prompt. The instruction leaves the stored
+prompt, request fingerprint and approval policy unchanged.
+
+Only new starts and completions for the bound running turn count. Before
+acknowledgement, a private replay index holds up to 128 hashed turn/item
+identities across all candidate turns. If every eligible start and completion
+was recorded, binding keeps only matching entries and frees the other slots.
+If the index cannot fit at dispatch or the identity limit prevents recording
+an event before acknowledgement, progress stays disabled for that turn.
+The same applies if the ledger completion reserve prevents recording an
+eligible event before or after acknowledgement. The last progress and
+deadlines remain unchanged even if space returns or the pipeline restarts.
+After binding, a full index ignores new identities but still accepts
+completions for recorded starts. It stores no progress text or tool payloads.
+
+The optional `idle_timeout_seconds` requires progress reporting and an
+integer from 1 to one less than the existing `timeout_seconds`. Omit it to
+keep only the hard timeout. Silence starts at dispatch. Each qualifying
+observation before expiry moves the idle deadline at most to the original
+hard deadline. The scheduler checks silence only while running. Approval
+waits retain the hard deadline. An interrupt leaves the slot held until
+terminal evidence arrives. Reuse the same options with the same request key.
+
+Terminal answers prefer `final_answer` messages, excluding commentary and
+unsupported phases before applying the 4096-byte limit. With no explicit
+final, missing or null phases retain legacy text order and the task reports
+`answer_phase` as `unknown`.
+
+### Existing terminal handling to follow up separately
+
+- A `final_answer` delivered by `item/completed` can be lost if the subsequent
+  `turn/completed` has empty `items`. Preserve bounded final text for the
+  owned turn and test split delivery.
+- A request-shaped `turn/completed` with a top-level `id` and matching thread
+  and turn IDs can release the slot. Require a notification and test that
+  a request leaves the slot held.
+
 ## Unreleased: ordinary provider-feedback execution (2026-11-15)
 
 Support bounded ordinary Runner metadata recovery and provider waiting without
