@@ -23,7 +23,8 @@
 # Modified 2026-11-15: configure the existing owner-daemon metadata interface explicitly.
 # Modified 2026-11-16: copy and pin an explicitly selected native code-mode companion.
 # Modified 2026-12-05: prepare the two first-roundtrip bindings and launcher config together.
-"""Prepare a NEW owner-only runtime prefix from source. Never start or install."""
+# Modified 2026-12-24: opt-in native provenance and cold recovery.
+"""Prepare or inspect a private prefix and recover pinned native devices offline."""
 import argparse
 import ast
 from contextlib import contextmanager
@@ -645,7 +646,7 @@ def configure_resource_policy(prefix,*,policy_file,policy_sha256,dry_run=False):
  return _binding_change(prefix,'resource_scheduler','scheduler',binding,dry_run=dry_run)
 
 def configure_codex(prefix,*,binary,binary_sha256,workspace=None,models=None,
-                    policy_file=None,policy_sha256=None,code_mode_host=None,code_mode_host_sha256=None,dry_run=False):
+                    policy_file=None,policy_sha256=None,code_mode_host=None,code_mode_host_sha256=None,pin_native_filesystem=False,dry_run=False):
  _operator_imports()
  from codex_pipeline import validate_policy
  prefix=Path(prefix)
@@ -661,10 +662,23 @@ def configure_codex(prefix,*,binary,binary_sha256,workspace=None,models=None,
  def binding():
   policy,source=read_operator_policy(policy_file,policy_sha256) if imported else (canary,None)
   value=_codex_native_binding(binary,binary_sha256,code_mode_host,code_mode_host_sha256)
+  if pin_native_filesystem:
+   from native_recovery import pin_origin
+   value['native_origin']=pin_origin(value)
   value['policy']=policy
   if source is not None:value['policy_source']=source
   return value
  return _binding_change(prefix,'codex_pipeline','codex',binding,dry_run=dry_run)
+
+
+def recover_codex_device(prefix,*,binding_sha256,sha256,code_mode_host_sha256,plan_sha256=None,dry_run=False):
+ if (dry_run and plan_sha256 is not None) or (not dry_run and not plan_sha256):
+  raise BootstrapError('Use dry-run first, then supply the reviewed plan SHA256')
+ with operator_context(prefix) as (prefix,runtime,owner,directory,_):
+  from native_recovery import recover
+  same_directory(prefix,owner)
+  return recover(runtime,directory,binding_sha256=binding_sha256,sha256=sha256,
+                 code_mode_host_sha256=code_mode_host_sha256,plan_sha256=plan_sha256,dry_run=dry_run)
 
 
 def _canary_policy(workspace,models):
@@ -907,7 +921,7 @@ def activate_config(prefix,*,config=None,dry_run=False):
 def main(argv=None):
  if sys.version_info<(3,12):
   print('LAF requires Python 3.12 or later.',file=sys.stderr);return 1
- parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-mailbox','configure-codex','configure-resource-policy','snapshot-codex','daemon-command'))
+ parser=Parser(description=__doc__);parser.add_argument('action',choices=('prepare','doctor','admission','activate-config','configure-orchestrator','configure-router','configure-mailbox','configure-codex','configure-resource-policy','snapshot-codex','recover-codex-device','daemon-command'))
  parser.add_argument('--prefix',type=Path,required=True);parser.add_argument('--sdk-python',type=Path)
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
  parser.add_argument('--single-ordinary-slot',action='store_true',help='Select one ordinary slot at NEW prefix preparation; retain all stock resource limits')
@@ -916,16 +930,21 @@ def main(argv=None):
  parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
  parser.add_argument('--code-mode-host-source',type=Path);parser.add_argument('--code-mode-host',type=Path);parser.add_argument('--code-mode-host-sha256')
+ parser.add_argument('--pin-native-filesystem',action='store_true',help='Pin filesystem UUID and boot for the initial Codex pair')
+ parser.add_argument('--binding-sha256',help='Trusted final bootstrap binding digest for device recovery')
+ parser.add_argument('--plan-sha256',help='Reviewed dry-run digest for cold device recovery')
  parser.add_argument('--task-id');parser.add_argument('--request-id');parser.add_argument('--request-sha256')
  parser.add_argument('--sha256');parser.add_argument('--workspace',type=Path);parser.add_argument('--source',type=Path)
  parser.add_argument('--policy-file',type=Path,help='Protected private snapshot for explicit Codex or resource-policy selection')
  parser.add_argument('--policy-sha256',help='Expected SHA256 of the policy source raw bytes')
  try:
   args=parser.parse_args(argv)
-  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256','task_id','request_id','request_sha256') if getattr(args,name) is not None}
+  selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256','task_id','request_id','request_sha256','binding_sha256','plan_sha256') if getattr(args,name) is not None}
   allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
            'configure-mailbox':{'task_id','request_id','request_sha256'},
            'configure-codex':{'native','sha256','workspace','model','policy_file','policy_sha256','code_mode_host','code_mode_host_sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256','code_mode_host_source','code_mode_host_sha256'},'daemon-command':set()}
+  recovery_inputs={'binding_sha256','sha256','code_mode_host_sha256'}
+  allowed['recover-codex-device']=recovery_inputs|{'plan_sha256'}
   first_roundtrip=None
   if args.first_roundtrip:
    required_first={'sdk_python','native','sha256','model','task_id','request_id','request_sha256'}
@@ -936,9 +955,11 @@ def main(argv=None):
                     'code_mode_host':args.code_mode_host,'code_mode_host_sha256':args.code_mode_host_sha256,
                     'slot':{'task_id':args.task_id,'request_id':args.request_id,'request_sha256':args.request_sha256}}
   if (selected-allowed[args.action] or args.action in ('doctor','admission','daemon-command') and args.dry_run
-      or args.single_ordinary_slot and args.action!='prepare'):
+      or args.single_ordinary_slot and args.action!='prepare'
+      or args.pin_native_filesystem and args.action!='configure-codex'):
    raise BootstrapError('Options do not match the explicit action')
   required={'configure-router':{'socket','model'},'configure-mailbox':{'task_id','request_id','request_sha256'},'configure-codex':{'native','sha256'},'configure-resource-policy':{'policy_file','policy_sha256'},'snapshot-codex':{'source','sha256'}}
+  required['recover-codex-device']=recovery_inputs
   if required.get(args.action,set())-selected:raise BootstrapError('Explicit operator inputs are missing')
   if args.action=='prepare':result=prepare_prefix(args.prefix,sdk_python=args.sdk_python,dry_run=args.dry_run,
                   router_setup=args.router_setup,router_setup_sha256=args.router_setup_sha256,
@@ -949,12 +970,20 @@ def main(argv=None):
   elif args.action=='configure-orchestrator':result=configure_orchestrator(args.prefix,dry_run=args.dry_run)
   elif args.action=='configure-router':result=configure_router(args.prefix,socket_path=args.socket,models=args.model,dry_run=args.dry_run)
   elif args.action=='configure-mailbox':result=configure_mailbox(args.prefix,task_id=args.task_id,request_id=args.request_id,request_sha256=args.request_sha256,dry_run=args.dry_run)
-  elif args.action=='configure-codex':result=configure_codex(args.prefix,binary=args.native,binary_sha256=args.sha256,workspace=args.workspace,models=args.model,policy_file=args.policy_file,policy_sha256=args.policy_sha256,code_mode_host=args.code_mode_host,code_mode_host_sha256=args.code_mode_host_sha256,dry_run=args.dry_run)
+  elif args.action=='recover-codex-device':
+   result=recover_codex_device(args.prefix,binding_sha256=args.binding_sha256,sha256=args.sha256,
+           code_mode_host_sha256=args.code_mode_host_sha256,plan_sha256=args.plan_sha256,dry_run=args.dry_run)
+  elif args.action=='configure-codex':result=configure_codex(args.prefix,binary=args.native,binary_sha256=args.sha256,workspace=args.workspace,models=args.model,policy_file=args.policy_file,policy_sha256=args.policy_sha256,code_mode_host=args.code_mode_host,code_mode_host_sha256=args.code_mode_host_sha256,pin_native_filesystem=args.pin_native_filesystem,dry_run=args.dry_run)
   elif args.action=='configure-resource-policy':result=configure_resource_policy(args.prefix,policy_file=args.policy_file,policy_sha256=args.policy_sha256,dry_run=args.dry_run)
   elif args.action=='snapshot-codex':result=snapshot_codex(args.prefix,source=args.source,expected_sha256=args.sha256,code_mode_host_source=args.code_mode_host_source,code_mode_host_sha256=args.code_mode_host_sha256,dry_run=args.dry_run)
   else:result=daemon_command(args.prefix)
   print(json.dumps(result,indent=2));return 0
- except (OSError,ValueError,RuntimeError,SyntaxError):
+ except (OSError,ValueError,RuntimeError,SyntaxError) as error:
+  if 'args' in locals() and args.action=='recover-codex-device':
+   code=getattr(error,'code',None)
+   if type(code) is not str or not re.fullmatch('[A-Z_]{1,80}',code):code='NATIVE_RECOVERY_UNCONFIRMED'
+   print(code+'. Keep services stopped. Inspect with --dry-run before any further action.',file=sys.stderr)
+   return 1
   print('LAF bootstrap unavailable. Use a NEW private prefix and inspect prerequisites; no install/start/repair was attempted.',file=sys.stderr);return 1
 
 if __name__=='__main__':raise SystemExit(main())

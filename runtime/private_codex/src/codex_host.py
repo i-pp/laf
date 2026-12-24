@@ -3,6 +3,7 @@
 # Modified 2026-11-13: read NEW-prefix executor/policy from one atomic binding record.
 # Modified 2026-11-15: retain fixed read-rejection diagnostics without raw messages.
 # Modified 2026-11-16: verify explicitly pinned native code-mode companion before executor use.
+# Modified 2026-12-24: verify boot-scoped device evidence without changing policy hashes.
 import hashlib
 from contextlib import closing
 import json
@@ -118,11 +119,15 @@ def executor_configuration(runtime, binary):
         for name in ('codex-pipeline-executor.json', 'codex-pipeline-policy.json'):
             path = root / name
             if path.exists() or path.is_symlink(): raise PipelineError('CONFLICTING_BOOTSTRAP_POLICY')
-        path = Path(binary)
-        if file_identity(path.lstat()) != binding['binary_identity']: raise PipelineError('NATIVE_BINARY_IDENTITY_CHANGED')
-        binary_snapshot(binary, binding['binary_sha256'])
-        if file_identity(path.lstat()) != binding['binary_identity']: raise PipelineError('NATIVE_BINARY_IDENTITY_CHANGED')
-        if 'code_mode_host' in binding: native_companion_snapshot(binary, binding['code_mode_host'])
+        if 'native_origin' in binding:
+            from native_recovery import verify_executor
+            verify_executor(root, binding, binding_raw)
+        else:
+            path = Path(binary)
+            if file_identity(path.lstat()) != binding['binary_identity']: raise PipelineError('NATIVE_BINARY_IDENTITY_CHANGED')
+            binary_snapshot(binary, binding['binary_sha256'])
+            if file_identity(path.lstat()) != binding['binary_identity']: raise PipelineError('NATIVE_BINARY_IDENTITY_CHANGED')
+            if 'code_mode_host' in binding: native_companion_snapshot(binary, binding['code_mode_host'])
         _, project = bootstrap_paths(root)
         bundle = load_project_policy(project)
         policy = validate_policy(binding['policy'])

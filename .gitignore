@@ -32,6 +32,14 @@ cache/
 logs/
 state/
 runtime/
+# Modified 2026-12-24: expose only the new packaged recovery source.
+!/runtime/
+/runtime/*
+!/runtime/private_codex/
+/runtime/private_codex/*
+!/runtime/private_codex/src/
+/runtime/private_codex/src/*
+!/runtime/private_codex/src/native_recovery.py
 .runtime/
 *.gguf
 *.onnx
