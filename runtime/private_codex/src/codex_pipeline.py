@@ -103,6 +103,14 @@ def terminal_answer(turn, pending=None):
             'answer_truncated': len(encoded) > ANSWER_BYTES or truncated}
 
 
+def lost_legacy_final(task):
+    # Older ACKs have no pending index. Before completion their answer is
+    # null, so the existing truncation bit can mark a lost first item.
+    return (task['state'] in HELD and task.get('remote_turn') is not None
+            and 'pending_final' not in task and task.get('answer') is None
+            and task.get('answer_truncated') is True)
+
+
 def retain_final(state, task, params):
     # Unlike progress identities, text must never be staged for candidate turns.
     item = params.get('item')
@@ -111,7 +119,12 @@ def retain_final(state, task, params):
             or item.get('type') != 'agentMessage' or item.get('phase') != 'final_answer'
             or not isinstance(item.get('text'), str)):
         return
-    pending = task.setdefault('pending_final', {'ids': [], 'parts': [], 'truncated': False})
+    legacy = 'pending_final' not in task
+    if legacy:
+        if task.get('answer') is not None or lost_legacy_final(task):
+            return
+        task['pending_final'] = {'ids': [], 'parts': [], 'truncated': False}
+    pending = task['pending_final']
     parts = pending['parts']
     # Pre-identity ledgers can still supply their prefix, but cannot distinguish
     # a replay from a new item. Never infer identity from the text.
@@ -131,6 +144,12 @@ def retain_final(state, task, params):
     # JSON escapes can expand a byte sixfold. Check the actual ledger and
     # freeze the prefix on overflow, even if another task later frees space.
     if len(packed(state).encode()) > LEDGER_BYTES - COMPLETION_RESERVE:
+        if legacy:
+            # Roll back the entire tentative index. JSON true costs one
+            # byte less than false, even at the hard ledger limit.
+            task.pop('pending_final')
+            task['answer_truncated'] = True
+            return
         ids.pop()
         parts.pop()
         pending['truncated'] = True
@@ -824,6 +843,8 @@ class Pipeline:
 
     @staticmethod
     def _view(t):
+        if lost_legacy_final(t):
+            t = {**t, 'answer_truncated': False}
         return {k: v for k, v in t.items() if k not in ('pending_final', 'progress_items', 'prompt', 'remote_turn', 'stop_sent', 'pending_turn', 'pending_approval_turn', 'resource_token', 'resource_binding', 'provider_feedback_pending', 'provider_error_pending', 'provider_feedback_uncertain', 'provider_error_uncertain', 'pending_provider_turns', 'pending_provider_turn_overflow', 'pending_provider_error_overflow')}
 
     def queue(self, task_id, request_key):
@@ -1012,7 +1033,9 @@ class Pipeline:
                 task.update(state='UNKNOWN',provider_feedback_uncertain=True,reason_code='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN')
                 return
         if task['state'] in TERMINAL: return
-        task.update(state=state, **terminal_answer(turn, task.pop('pending_final', None)))
+        pending = ({'parts': [], 'truncated': True} if lost_legacy_final(task)
+                   else task.pop('pending_final', None))
+        task.update(state=state, **terminal_answer(turn, pending))
         task.pop('progress_items', None)
         if (task.get('reason_code')=='PROVIDER_FEEDBACK_PERSISTENCE_UNKNOWN'
                 and not any(task.get(key) for key in ('provider_feedback_pending','provider_error_pending','provider_feedback_uncertain','provider_error_uncertain'))):task.pop('reason_code')

@@ -50,7 +50,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / 'runtime/private_codex/src'))
 from codex_app_protocol import (ProtocolClient, ProtocolError, ProtocolUnknown, RpcError,
     _FIELDS, METHOD_SCHEMAS)
-from codex_pipeline import Pipeline, PipelineError, build_pipeline, validate_arguments, digest, COMPLETION_RESERVE
+from codex_pipeline import (Pipeline, PipelineError, build_pipeline, validate_arguments, digest,
+    LEDGER_BYTES, COMPLETION_RESERVE)
 from codex_host import HostGateway, DaemonPipelineProxy
 from concurrency import lease
 from daemon import Daemon
@@ -231,11 +232,11 @@ class Peer:
     def count(self, method): return sum(m == method for m, _ in self.calls)
 
 class PipelineTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, schema=1):
         runtime_fixture(self, 'laf-catalog-pipeline-')
         self.workspace = self.root / 'workspace'
         self.workspace.mkdir()
-        self.policy = {'schema': 1, 'workspaces': {'fixture': str(self.workspace)}, 'models': ['offline-model'],
+        self.policy = {'schema': schema, 'workspaces': {'fixture': str(self.workspace)}, 'models': ['offline-model'],
                        'max_threads': 4, 'max_tasks': 16, 'concurrency': 1, 'timeout_seconds': 120}
         self.now = 1000
         self.peer = Peer(str(self.workspace))
@@ -337,14 +338,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.peer.count('turn/start'),0)
 
 # Modified 2026-12-24: drive progress and deadlines through the synthetic wire and ledger.
-class ProgressTests(unittest.TestCase):
+class ProgressFixture(unittest.TestCase):
+    schema = 1
     tearDown = PipelineTests.tearDown
     new_pipeline = PipelineTests.new_pipeline
     call = PipelineTests.call
     start = PipelineTests.start
 
     def setUp(self):
-        PipelineTests.setUp(self)
+        PipelineTests.setUp(self, schema=self.schema)
         self.thread = self.start()
         self.args = dict(thread_id=self.thread, prompt='Return exactly OK', request_key='submit')
         self.items = [
@@ -385,6 +387,89 @@ class ProgressTests(unittest.TestCase):
         return {'method': 'turn/completed', 'params': {'threadId': 'remote-0',
             'turn': {**self.remote, 'status': 'completed', 'items': self.items}}}
 
+
+class LegacyFinalTests(ProgressFixture):
+    schema = 2
+
+    def setUp(self):
+        super().setUp()
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.item('command')
+        # Simulate a turn bound before split retention was introduced.
+        self.pipeline._mutate(lambda s: s['tasks'][self.task].pop('pending_final'))
+        self.pipeline = self.new_pipeline()
+
+    def used(self):
+        return self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+
+    def fill_to(self, size):
+        def fill(s):
+            # Vary synthetic event size without changing the ledger schema.
+            s['events'][0]['padding'] = ''
+            s['events'][0]['padding'] = 'x' * (size - self.pipeline.capacity(s)['history_bytes'])
+        self.pipeline._mutate(fill)
+        self.assertEqual(self.used(), size)
+
+    def reject_at(self, size):
+        before = self.read()
+        bound = self.pipeline._mutate(lambda s: s['tasks'][self.task])
+        self.fill_to(size)
+        self.now += 3
+        self.final_item('private-lost')
+        self.assertEqual(self.used(), size - 1)
+        self.assertEqual(self.read(), before)
+        self.assertFalse(self.call('threads_list')['tasks'][0]['answer_truncated'])
+        self.pipeline = self.new_pipeline()
+        self.assertEqual(self.pipeline._mutate(lambda s: s['tasks'][self.task]),
+                         dict(bound, answer_truncated=True))
+        self.assertEqual(self.read(), before)
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+
+    def test_reserve_boundary_allows_authoritative_snapshot_without_recovery(self):
+        self.reject_at(LEDGER_BYTES - COMPLETION_RESERVE)
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def test_full_ledger_freezes_empty_prefix_across_restart_recovery_and_replay(self):
+        self.reject_at(LEDGER_BYTES)
+        self.pipeline._mutate(lambda s: s['events'][0].update(padding=''))
+        frozen = self.ledger()
+        self.final_item('private-lost')
+        self.final_item('private-tail', 'new')
+        self.assertEqual(self.ledger(), frozen)
+        self.remote.update(status='completed', items=self.items[:-1])
+        view = self.read()
+        self.assertEqual((view['state'], view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('COMPLETED', '', 'final_answer', True))
+        self.assertNotIn('private-', self.ledger())
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_exact_fit_keeps_first_id_and_prefix_on_next_rejection(self):
+        limit = LEDGER_BYTES - COMPLETION_RESERVE
+        candidate = json.loads(self.ledger())
+        candidate['tasks'][self.task]['pending_final'] = {'ids': [digest('answer')], 'parts': ['OK'], 'truncated': False}
+        growth = self.pipeline.capacity(candidate)['history_bytes'] - self.used()
+        self.fill_to(limit - growth)
+        self.final_item()
+        self.assertEqual(self.used(), limit)
+        self.final_item('private-tail', 'new')
+        self.assertLessEqual(self.used(), limit)
+        pending = json.loads(self.ledger())['tasks'][self.task]['pending_final']
+        self.assertEqual(pending, {'ids': [digest('answer')], 'parts': ['OK'], 'truncated': True})
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_truncated']), ('OK', True))
+
+    def test_stored_legacy_truncated_answer_survives_reopen(self):
+        self.terminal([{'type': 'agentMessage', 'text': 'x' * 4097}])
+        self.pipeline._mutate(lambda s: s['tasks'][self.task].pop('answer_phase'))
+        self.pipeline = self.new_pipeline()
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_truncated']), ('x' * 4096, True))
+        self.assertNotIn('answer_phase', view)
+
+
+class ProgressTests(ProgressFixture):
     def test_only_owned_notification_can_complete_a_bound_turn(self):
         self.submit()
         event = self.completion()
