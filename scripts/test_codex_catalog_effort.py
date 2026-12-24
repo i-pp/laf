@@ -24,6 +24,7 @@
 # Project-authored canonical feature-only adaptation; see SOURCE_ORIGIN.md.
 # Modified 2026-12-02: test per-operation capability refusal and version-neutral initialization.
 # Modified 2026-12-24: check interrupted history across pipeline reopen and idle cleanup.
+# Modified 2026-12-24: cover notification ownership and split final answers.
 
 """Provider catalog, immutable selection and full-wire regressions, entirely offline.
 
@@ -49,7 +50,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / 'runtime/private_codex/src'))
 from codex_app_protocol import (ProtocolClient, ProtocolError, ProtocolUnknown, RpcError,
     _FIELDS, METHOD_SCHEMAS)
-from codex_pipeline import Pipeline, PipelineError, build_pipeline, validate_arguments, digest, COMPLETION_RESERVE
+from codex_pipeline import (Pipeline, PipelineError, build_pipeline, validate_arguments, digest,
+    LEDGER_BYTES, COMPLETION_RESERVE)
 from codex_host import HostGateway, DaemonPipelineProxy
 from concurrency import lease
 from daemon import Daemon
@@ -230,11 +232,11 @@ class Peer:
     def count(self, method): return sum(m == method for m, _ in self.calls)
 
 class PipelineTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self, schema=1):
         runtime_fixture(self, 'laf-catalog-pipeline-')
         self.workspace = self.root / 'workspace'
         self.workspace.mkdir()
-        self.policy = {'schema': 1, 'workspaces': {'fixture': str(self.workspace)}, 'models': ['offline-model'],
+        self.policy = {'schema': schema, 'workspaces': {'fixture': str(self.workspace)}, 'models': ['offline-model'],
                        'max_threads': 4, 'max_tasks': 16, 'concurrency': 1, 'timeout_seconds': 120}
         self.now = 1000
         self.peer = Peer(str(self.workspace))
@@ -336,14 +338,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.peer.count('turn/start'),0)
 
 # Modified 2026-12-24: drive progress and deadlines through the synthetic wire and ledger.
-class ProgressTests(unittest.TestCase):
+class ProgressFixture(unittest.TestCase):
+    schema = 1
     tearDown = PipelineTests.tearDown
     new_pipeline = PipelineTests.new_pipeline
     call = PipelineTests.call
     start = PipelineTests.start
 
     def setUp(self):
-        PipelineTests.setUp(self)
+        PipelineTests.setUp(self, schema=self.schema)
         self.thread = self.start()
         self.args = dict(thread_id=self.thread, prompt='Return exactly OK', request_key='submit')
         self.items = [
@@ -376,6 +379,342 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual((view['state'], view['answer'], view['answer_phase']), ('COMPLETED', 'OK', 'final_answer'))
         self.assertFalse(view['answer_truncated'])
         self.assertNotIn('private-', self.ledger())
+
+    def final_item(self, value='OK', ident='answer', **options):
+        self.item(ident, 'item/completed', kind='agentMessage', phase='final_answer', text=value, **options)
+
+    def completion(self):
+        return {'method': 'turn/completed', 'params': {'threadId': 'remote-0',
+            'turn': {**self.remote, 'status': 'completed', 'items': self.items}}}
+
+
+class LegacyFinalTests(ProgressFixture):
+    schema = 2
+
+    def setUp(self):
+        super().setUp()
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.item('command')
+        # Simulate a turn bound before split retention was introduced.
+        self.pipeline._mutate(lambda s: s['tasks'][self.task].pop('pending_final'))
+        self.pipeline = self.new_pipeline()
+
+    def used(self):
+        return self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+
+    def fill_to(self, size):
+        def fill(s):
+            # Vary synthetic event size without changing the ledger schema.
+            s['events'][0]['padding'] = ''
+            s['events'][0]['padding'] = 'x' * (size - self.pipeline.capacity(s)['history_bytes'])
+        self.pipeline._mutate(fill)
+        self.assertEqual(self.used(), size)
+
+    def reject_at(self, size):
+        before = self.read()
+        bound = self.pipeline._mutate(lambda s: s['tasks'][self.task])
+        self.fill_to(size)
+        self.now += 3
+        self.final_item('private-lost')
+        self.assertEqual(self.used(), size - 1)
+        self.assertEqual(self.read(), before)
+        self.assertFalse(self.call('threads_list')['tasks'][0]['answer_truncated'])
+        self.pipeline = self.new_pipeline()
+        self.assertEqual(self.pipeline._mutate(lambda s: s['tasks'][self.task]),
+                         dict(bound, answer_truncated=True))
+        self.assertEqual(self.read(), before)
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+
+    def test_reserve_boundary_allows_authoritative_snapshot_without_recovery(self):
+        self.reject_at(LEDGER_BYTES - COMPLETION_RESERVE)
+        self.terminal(self.items)
+        self.assert_exact()
+
+    def test_full_ledger_freezes_empty_prefix_across_restart_recovery_and_replay(self):
+        self.reject_at(LEDGER_BYTES)
+        self.pipeline._mutate(lambda s: s['events'][0].update(padding=''))
+        frozen = self.ledger()
+        self.final_item('private-lost')
+        self.final_item('private-tail', 'new')
+        self.assertEqual(self.ledger(), frozen)
+        self.remote.update(status='completed', items=self.items[:-1])
+        view = self.read()
+        self.assertEqual((view['state'], view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('COMPLETED', '', 'final_answer', True))
+        self.assertNotIn('private-', self.ledger())
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_exact_fit_keeps_first_id_and_prefix_on_next_rejection(self):
+        limit = LEDGER_BYTES - COMPLETION_RESERVE
+        candidate = json.loads(self.ledger())
+        candidate['tasks'][self.task]['pending_final'] = {'ids': [digest('answer')], 'parts': ['OK'], 'truncated': False}
+        growth = self.pipeline.capacity(candidate)['history_bytes'] - self.used()
+        self.fill_to(limit - growth)
+        self.final_item()
+        self.assertEqual(self.used(), limit)
+        self.final_item('private-tail', 'new')
+        self.assertLessEqual(self.used(), limit)
+        pending = json.loads(self.ledger())['tasks'][self.task]['pending_final']
+        self.assertEqual(pending, {'ids': [digest('answer')], 'parts': ['OK'], 'truncated': True})
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_truncated']), ('OK', True))
+
+    def test_stored_legacy_truncated_answer_survives_reopen(self):
+        self.terminal([{'type': 'agentMessage', 'text': 'x' * 4097}])
+        self.pipeline._mutate(lambda s: s['tasks'][self.task].pop('answer_phase'))
+        self.pipeline = self.new_pipeline()
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_truncated']), ('x' * 4096, True))
+        self.assertNotIn('answer_phase', view)
+
+
+class ProgressTests(ProgressFixture):
+    def test_only_owned_notification_can_complete_a_bound_turn(self):
+        self.submit()
+        event = self.completion()
+        self.peer.client.receive({'id': 0, **event})
+        for extra in ({'result': {}}, {'error': {}}, {'id': None}, {'jsonrpc': '1.0'}):
+            self.pipeline.receive({**event, **extra})
+        for kind in ('server_request', 'response'):
+            self.pipeline.receive({'kind': kind, 'message': event})
+        self.pipeline.receive({'kind': 'notification', 'known': False, 'message': event})
+        self.pipeline.receive({'kind': 'notification', 'message': {'id': 9, **event}})
+        for change in ({'threadId': 'foreign'}, {'turn': None}, {'turn': {**event['params']['turn'], 'id': 'prior'}},
+                       {'turn': {**event['params']['turn'], 'items': None}}):
+            self.peer.client.receive({**event, 'params': {**event['params'], **change}})
+        self.assertEqual(self.read()['state'], 'RUNNING')
+        self.assertEqual(json.loads(self.ledger())['threads'][self.thread]['active_task'], self.task)
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['available_execution_slots'], 0)
+        self.peer.client.receive({'jsonrpc': '2.0', **event})
+        self.assert_exact()
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['available_execution_slots'], 1)
+
+    def test_preack_requests_cannot_supply_terminal_evidence_or_answers(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.remote = result['result']['turn']
+                self.peer.client.receive({'id': 1, **self.completion()})
+                self.final_item('private-unbound')
+                self.final_item('private-foreign', turn='prior')
+                self.peer.client.receive({'id': 2, 'method': 'item/fileChange/requestApproval',
+                                          'params': {'threadId': 'remote-0', 'turnId': 'turn-0'}})
+            return result
+        self.peer.client.exchange = exchange
+        self.submit()
+        self.assertEqual(self.read()['state'], 'WAITING_APPROVAL')
+        self.assertIsNone(self.read()['answer'])
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+        self.terminal([])
+        self.assertEqual((self.read()['answer'], self.read()['answer_phase']), ('', 'unknown'))
+        self.assertNotIn('private-', self.ledger())
+
+    def test_preack_notification_survives_later_request_until_ack(self):
+        def exchange(request, timeout):
+            result = self.peer(request, timeout)
+            if request['method'] == 'turn/start':
+                self.terminal(self.items)
+                self.terminal([])
+                self.peer.client.receive({'id': 'request', 'method': 'turn/completed', 'params': {
+                    'threadId': 'remote-0', 'turn': {'id': 'turn-0', 'status': 'failed', 'items': []}}})
+            return result
+        self.peer.client.exchange = exchange
+        self.submit()
+        self.assert_exact()
+
+    def test_split_final_is_private_until_terminal_and_replays_once_across_restart(self):
+        self.submit()
+        self.final_item()
+        view = self.read()
+        self.assertEqual((view['state'], view['answer']), ('RUNNING', None))
+        self.assertNotIn('OK', repr(view))
+        self.assertNotIn('OK', repr(self.call('threads_list')))
+        self.pipeline = self.new_pipeline()
+        self.final_item()
+        self.terminal([])
+        self.final_item('private-late')
+        self.terminal([dict(self.items[-1], text='private-late')])
+        self.assert_exact()
+        ledger = json.loads(self.ledger())
+        self.assertEqual([e['kind'] for e in ledger['events']].count('task_completed'), 1)
+        self.assertEqual(json.dumps(ledger['tasks'][self.task]).count('"OK"'), 1)
+        self.assertEqual(self.peer.count('turn/start'), 1)
+
+    def test_split_final_beats_legacy_without_progress_or_deadline_changes(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.now += 7
+        self.final_item()
+        view = self.read()
+        self.assertNotIn('progress', view)
+        self.assertEqual((view['deadline'], view['idle_deadline']), (1120, 1010))
+        self.remote.update(status='completed', items=self.items[:-1])
+        self.assert_exact()
+
+    def test_explicit_terminal_final_replaces_truncated_split_answer(self):
+        self.submit()
+        self.final_item('x' * 4097)
+        final = dict(self.items[-1], id='answer')
+        self.terminal(self.items[:-1] + [final, final])
+        self.assert_exact()
+        self.assertNotIn('x' * 4096, self.ledger())
+
+    def test_distinct_split_ids_preserve_equal_text_and_order_across_restart(self):
+        self.submit()
+        self.final_item('same', 'z')
+        self.final_item('middle', 'b')
+        self.pipeline = self.new_pipeline()
+        self.final_item('same', 'z')
+        self.final_item('same', 'a')
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('same\nmiddle\nsame', 'final_answer', False))
+        self.assertNotIn('pending_final', json.loads(self.ledger())['tasks'][self.task])
+
+    def test_distinct_snapshot_ids_preserve_equal_text_and_order(self):
+        self.submit()
+        first = dict(self.items[-1], id='z')
+        self.terminal([first, dict(first, id='b', text='middle'), dict(first, id='a'), first])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('OK\nmiddle\nOK', 'final_answer', False))
+
+    def test_snapshot_overlap_replaces_split_sequence_once(self):
+        self.submit()
+        self.final_item('private-split-only', 'other')
+        self.final_item()
+        self.terminal([dict(self.items[-1], id='answer')])
+        self.assert_exact()
+
+    def test_conflicting_split_replay_keeps_first_value_after_restart(self):
+        self.submit()
+        self.final_item()
+        self.pipeline = self.new_pipeline()
+        self.final_item('private-conflict')
+        self.assertNotIn('private-', self.ledger())
+        self.terminal([])
+        self.assert_exact()
+
+    def test_conflicting_snapshot_id_uses_first_explicit_final_over_split(self):
+        self.submit()
+        self.final_item('private-split')
+        first = dict(self.items[-1], id='answer')
+        self.remote.update(status='completed', items=[first, dict(first, text='private-conflict')])
+        self.assert_exact()
+
+    def test_missing_or_invalid_identity_keeps_snapshot_occurrences_only(self):
+        self.submit()
+        final = self.items[-1]
+        self.peer.client.receive({'method': 'item/completed', 'params': {
+            'threadId': 'remote-0', 'turnId': 'turn-0', 'item': dict(final, text='private-no-id')}})
+        for ident in (None, '', 42):
+            self.final_item('private-unidentified', ident)
+        self.assertNotIn('private-', self.ledger())
+        self.terminal([final, final, dict(final, id=None), dict(final, id=None)])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('OK\nOK\nOK\nOK', 'final_answer', False))
+
+    def test_split_identity_limit_freezes_prefix_across_restart(self):
+        self.submit()
+        with patch('codex_pipeline.MAX_FINAL_ITEMS', 2):
+            self.final_item('x', 'z')
+            self.final_item('x', 'a')
+            self.final_item('x', 'z')
+            pending = json.loads(self.ledger())['tasks'][self.task]['pending_final']
+            self.assertEqual((len(pending['ids']), pending['truncated']), (2, False))
+            self.final_item('private-overflow', 'extra')
+        self.pipeline = self.new_pipeline()
+        self.final_item('private-tail', 'new')
+        self.assertNotIn('private-', self.ledger())
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('x\nx', 'final_answer', True))
+
+    def test_split_json_expansion_preserves_completion_reserve_and_freezes_prefix(self):
+        self.submit()
+        used = self.pipeline._mutate(self.pipeline.capacity)['history_bytes']
+        with patch('codex_pipeline.LEDGER_BYTES', used + COMPLETION_RESERVE + 5000):
+            self.final_item('\x00' * 4096)
+            self.assertLessEqual(self.pipeline._mutate(self.pipeline.capacity)['history_bytes'], used)
+        self.pipeline = self.new_pipeline()
+        self.final_item('private-tail', 'new')
+        self.terminal(self.items[:-1])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('', 'final_answer', True))
+        self.assertNotIn('private-', self.ledger())
+
+    def test_reopen_pre_identity_parts_does_not_guess_replay_from_text(self):
+        self.submit()
+        self.pipeline._mutate(lambda s: s['tasks'][self.task].update(
+            pending_final={'parts': ['old', 'prefix'], 'truncated': False}))
+        self.pipeline = self.new_pipeline()
+        self.final_item('old')
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('old\nprefix', 'final_answer', True))
+
+    def test_split_final_is_bounded_before_storage_at_utf8_boundary(self):
+        self.submit()
+        self.final_item('x' * 4095 + chr(0x3042) + 'private-overflow')
+        self.assertNotIn('private-', self.ledger())
+        self.pipeline = self.new_pipeline()
+        self.terminal([])
+        view = self.read()
+        self.assertEqual((view['answer'], view['answer_phase'], view['answer_truncated']),
+                         ('x' * 4095, 'final_answer', True))
+
+    def test_distinct_split_parts_share_one_budget_including_newlines(self):
+        self.submit()
+        self.final_item('A')
+        self.final_item('b' * 4092, ident='middle')
+        self.final_item('A')
+        self.final_item('A-private-overflow', ident='last')
+        self.assertNotIn('private-', self.ledger())
+        self.terminal([])
+        view = self.read()
+        self.assertEqual(view['answer'], 'A\n' + 'b' * 4092 + '\nA')
+        self.assertTrue(view['answer_truncated'])
+
+    def test_unowned_or_nonfinal_items_cannot_supply_split_text(self):
+        self.submit()
+        self.final_item('private-prior', turn='prior')
+        self.item('answer', kind='agentMessage', phase='final_answer', text='private-start')
+        for item in self.items[:-1]:
+            fields = dict(item)
+            self.item('other', 'item/completed', kind=fields.pop('type'), **fields)
+        self.item('tool', 'item/completed', phase='final_answer', text='private-tool')
+        event = {'method': 'item/completed', 'params': {'threadId': 'remote-0', 'turnId': 'turn-0',
+            'item': {**self.items[-1], 'id': 'answer', 'text': 'private-invalid'}}}
+        self.peer.client.receive({'id': 'request', **event})
+        self.peer.client.receive({**event, 'params': {**event['params'], 'threadId': 'foreign'}})
+        self.pipeline.receive({'kind': 'response', 'message': event})
+        self.pipeline.receive({**event, 'result': {}})
+        self.assertNotIn('private-', self.ledger())
+        self.assertNotIn('ambiguous', self.ledger())
+        self.terminal([])
+        self.assertEqual((self.read()['answer'], self.read()['answer_phase']), ('', 'unknown'))
+
+    def test_split_final_cannot_confirm_interrupt_or_undated_history(self):
+        self.submit(report_progress=True, idle_timeout_seconds=10)
+        self.now += 10
+        self.call('pipeline_tick')
+        self.final_item()
+        self.remote.update(status='interrupted')
+        self.peer.client.receive({'id': 1, 'method': 'turn/completed',
+                                  'params': {'threadId': 'remote-0', 'turn': self.remote}})
+        self.pipeline = self.new_pipeline()
+        self.assertEqual(self.read()['state'], 'STOP_REQUESTED')
+        self.assertIsNone(self.read()['answer'])
+        self.assertEqual(self.pipeline._mutate(self.pipeline.capacity)['held_tasks'], 1)
+        self.remote.update(completedAt=self.now)
+        view = self.read()
+        self.assertEqual((view['state'], view['answer'], view['answer_phase']), ('CANCELLED', 'OK', 'final_answer'))
+        self.assertEqual(self.peer.count('turn/interrupt'), 1)
 
     def assert_progress_dispatch(self, task_id, *, direct, idle):
         sent, = [p for method, p in self.peer.calls if method == 'turn/start']

@@ -151,19 +151,41 @@ hard deadline. The scheduler checks silence only while running. Approval
 waits retain the hard deadline. An interrupt leaves the slot held until
 terminal evidence arrives. Reuse the same options with the same request key.
 
-Terminal answers prefer `final_answer` messages, excluding commentary and
-unsupported phases before applying the 4096-byte limit. With no explicit
-final, missing or null phases retain legacy text order and the task reports
-`answer_phase` as `unknown`.
+### Terminal notifications and answers
 
-### Existing terminal handling to follow up separately
+Only a `turn/completed` notification for the owned thread and turn can
+complete a task through the event stream. A request or response cannot
+release the slot. An early completion must match the `turn/start`
+acknowledgement. Interrupted history still requires an integer `completedAt`.
+Before acknowledgement, a later explicit final snapshot replaces an earlier
+explicit final for the same candidate turn. A later sparse snapshot with
+the same turn and status cannot erase an earlier explicit final.
 
-- A `final_answer` delivered by `item/completed` can be lost if the subsequent
-  `turn/completed` has empty `items`. Preserve bounded final text for the
-  owned turn and test split delivery.
-- A request-shaped `turn/completed` with a top-level `id` and matching thread
-  and turn IDs can release the slot. Require a notification and test that
-  a request leaves the slot held.
+After acknowledgement, the pipeline privately retains `final_answer` text
+from matching `item/completed` agent messages with valid item IDs. This
+works across restarts with progress reporting off. These items neither
+reset the idle deadline nor complete the task.
+
+If the terminal snapshot contains even one explicit final, only its
+explicit finals supply the answer. This also applies when the snapshot
+contains just a subset of the retained IDs. A complete snapshot answer
+does not inherit truncation from split delivery.
+
+Within each source the first final for each item ID wins, even
+if a replay changes the text. Different IDs keep their original order
+and can repeat the same text. Snapshot finals without a usable ID keep
+each occurrence. If neither source supplies a final, missing or null
+phases retain legacy text order and `answer_phase` is `unknown`.
+Commentary and tool content are excluded.
+
+The 4096-byte UTF-8 limit includes separating newlines and excludes any
+incomplete character at the cut. Split delivery tracks up to 128 IDs per
+owned turn. If another item would exceed that limit or use the ledger
+completion reserve, retention stops at the saved prefix. Any cut sets
+`answer_truncated` for the selected answer. If even the first item cannot
+fit, the prefix stays empty across restarts and after space returns.
+Without an explicit snapshot final, the completed task then reports an
+empty, truncated `final_answer` and suppresses unphased text.
 
 ## Verify locally
 
