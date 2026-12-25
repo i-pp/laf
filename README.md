@@ -39,6 +39,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-11-22: identify third-party clients and distinguish local and private-workspace setup. -->
 
 <!-- Modified 2026-12-05: link the existing-owner first-roundtrip procedure. -->
+<!-- Modified 2026-12-25: recommend explicit GPU+CPU staging for a fresh setup. -->
 
 # Local AI Fabric
 
@@ -112,18 +113,25 @@ The listed sizes are downloads. Shared graphics memory draws from system DRAM.
 
 ## Getting Started
 
-1. **Model.** [Choose a model and prepare persistent storage](docs/laf-model-management.md#model-setup-from-the-local-ai-fabric-plugin).
-2. **Router and runtime.** [Configure and start the Router](docs/laf-configured-models.md).
-   Use the host prerequisites below to [prepare a private runtime](docs/bootstrap.md).
+1. **Fresh GPU+CPU setup (recommended).** [Choose a local model and persistent storage](docs/laf-model-management.md#model-setup-from-the-local-ai-fabric-plugin).
+   Record its exact tag, manifest digest and positive GPU layer count in the
+   owner's [Router descriptor](docs/bootstrap.md#stage-a-new-normal-gpucpu-router).
+   [Prepare a new prefix](docs/bootstrap.md#run-from-the-downloaded-source) with
+   `--router-setup`. Bare `prepare` still leaves the Router unstaged.
+2. **Router and runtime.** Verify the [host prerequisites](docs/laf-host-supervisor.md#host-configuration-contract)
+   and separately accept the running Router before binding its socket and model.
+   [CPU-only](docs/laf-configured-models.md#explicit-cpu-only-router) remains an explicit choice.
 3. **Client connection.** Choose the local Codex or private workspace path in [Installation](#installation).
-4. **First check.** In the connected client, use `laf_router_status` and look for `ready`.
+4. **First check.** Inspect `laf_router_status` for readiness and reserve warnings.
+   Neither `ready` nor [model residency in VRAM](docs/laf-configured-models.md#identity-and-failure-behavior)
+   proves that inference ran on the GPU.
 
 ## Installation
 
 Use Linux with Python 3.12 or later and install [MCP SDK 1.30.0](docs/laf-sdk-install.md).
 The SDK installer supports CPython 3.12 and 3.14 on Linux x86-64.
-For a fresh host, [verify the online SDK installation and private runtime](docs/codex-install.md#verify-a-fresh-online-install)
-before setting up a client or a backend.
+For a separate install-only check, [verify the online SDK installation and private runtime](docs/codex-install.md#verify-a-fresh-online-install)
+in its own prefix. Use a new prefix for the GPU+CPU setup above.
 
 - [First roundtrips on an existing owner host](docs/first-roundtrip.md):
   prepare a single launcher config for one Codex request and one mailbox question.

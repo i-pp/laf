@@ -18,6 +18,7 @@
 # This header is a summary, not a separate license or an amendment to KOL-v1.
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
+# Modified 2026-12-25: verify terminal refusal after a GPU residency failure.
 """Combined catalog/MCP regression tests, not live UDS or hardware acceptance."""
 import importlib.metadata
 import json
@@ -206,6 +207,25 @@ class IntegratedApplicationTests(unittest.TestCase):
         self.assertEqual(result['model'], SMALL)
         self.assertFalse(any(p == '/api/chat' for p, _ in self.fixture.api.calls))
         self.assertNotIn('manifest', json.dumps(result))
+
+    def test_zero_gpu_residency_fails_once_and_preserves_the_owned_receipt(self):
+        self.fixture.api.residency = {'size_vram': 0}
+        admitted = self.app.call('laf_router_submit_job', submission(NEXT))
+        job = self.fixture.controller.jobs[admitted['job_id']]
+        self.fixture.start()
+        self.assertTrue(job.done.wait(5))
+        self.assertIsNone(job.result)
+        self.assertEqual(self.fixture.lifecycle.calls.count('stop'), 1)
+        for _ in range(2):
+            result = self.app.call('laf_router_get_job', {'handle': admitted['handle']})
+            self.assertEqual((result['outcome'], result['status']), ('TERMINAL', 'failed'))
+            self.assertEqual((result['model'], result['job_id']), (NEXT, job.id))
+            self.assertNotIn('content', result)
+            self.assertNotIn('VRAM', json.dumps(result))
+            self.assertFalse(result['automatic_retry'])
+            self.assertFalse(result['physical_stop_confirmed'])
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(sum(p == '/api/chat' for p, _ in self.fixture.api.calls), 1)
 
     def test_mismatched_real_job_model_is_unknown(self):
         admitted = self.app.call('laf_router_submit_job', submission())

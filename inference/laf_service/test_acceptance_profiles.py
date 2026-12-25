@@ -18,6 +18,7 @@
 # This header is a summary, not a separate license or an amendment to KOL-v1.
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
+# Modified 2026-12-25: exercise explicit GPU residency in acceptance profiles.
 """Offline candidate catalog regressions; no Docker, models, or real inference."""
 import copy
 import json
@@ -66,7 +67,7 @@ class FakeAPI:
     def __call__(self, path, body=None, **kwargs):
         self.calls.append((path, copy.deepcopy(body)))
         if path == '/api/tags': return {'models': [{'name': p['reference']} for p in profiles()]}
-        if path == '/api/ps': return {'models': [] if self.loaded is None else [{'name': self.loaded}]}
+        if path == '/api/ps': return {'models': [] if self.loaded is None else [{'name': self.loaded, 'size_vram': 1}]}
         if path == '/api/generate': self.loaded = None; return {'done': True}
         if path == '/api/chat':
             self.loaded = body['model']
@@ -252,10 +253,22 @@ class OllamaOnlyTest(unittest.TestCase):
         backend, client, api = candidate(); self.start(backend)
         def wrong(path, body=None, **kwargs):
             result = api(path, body, **kwargs)
-            if path == '/api/ps': result = {'models': [{'name': 'wrong:tag'}]}
+            if path == '/api/ps': result = {'models': [{'name': 'wrong:tag', 'size_vram': 1}]}
             return result
         backend.api = wrong
         with self.assertRaises(ServiceError): backend.generate(job(), lambda: None)
+
+    def test_explicit_candidate_gpu_layers_require_residency(self):
+        backend, _, api = candidate(); self.start(backend)
+        def missing(path, body=None, **kwargs):
+            result = api(path, body, **kwargs)
+            if path == '/api/ps': result['models'][0].pop('size_vram')
+            return result
+        backend.api = missing
+        with self.assertRaisesRegex(ServiceError, 'VRAM residency unconfirmed'):
+            backend.generate(job(), lambda: None)
+        self.assertFalse(backend.health()['ready'])
+        self.assertEqual(sum(path == '/api/chat' for path, _ in api.calls), 1)
 
     def test_idle_controller_never_recovers_flash(self):
         backend, client, _ = candidate()

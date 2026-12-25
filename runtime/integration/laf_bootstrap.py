@@ -24,6 +24,7 @@
 # Modified 2026-11-16: copy and pin an explicitly selected native code-mode companion.
 # Modified 2026-12-05: prepare the two first-roundtrip bindings and launcher config together.
 # Modified 2026-12-24: opt-in native provenance and cold recovery.
+# Modified 2026-12-25: distinguish Router configuration from unprobed prerequisites.
 """Prepare or inspect a private prefix and recover pinned native devices offline."""
 import argparse
 import ast
@@ -239,6 +240,14 @@ def _router_owner_path(value, stage):
   raise BootstrapError('Canonical owner Router path outside new stage required')
  return path
 
+def _router_prerequisites(binding):
+ # The validated binding includes an explicit model allowlist. Neither it
+ # nor a reviewed setup descriptor tells us what the provider has loaded.
+ return {'binding':binding,'model_allowlist':binding,'model_installed':'not_probed',
+         'provider_image':'not_probed','gpu_devices':'not_probed',
+         'ram_reserve':'not_probed','vram_reserve':'not_probed',
+         'router_readiness':'not_probed','gpu_residency':'not_probed','gpu_execution':'not_probed'}
+
 def _router_setup(prefix, descriptor, sha256):
  # Existing mode-0600, bounded, canonical owner document reader; the raw
  # descriptor is not copied. Reuse the provider/profile validators.
@@ -361,7 +370,10 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
          'next_command':['python3','-B',str(prefix/'runtime/integration/laf_bootstrap.py'),'doctor','--prefix',str(prefix)]}
  if first_bindings is not None:result['profile']=config['profile']
  if single_summary is not None:result['scheduler_selection']=single_summary
- if planned is not None:result['router_setup']=planned[2]
+ if planned is not None:
+  result['router_setup']=planned[2]
+  result['router_prerequisites']=dict(_router_prerequisites('unconfigured'),
+                                     host_policy='validated',gpu_model='validated')
  if dry_run:return result
  old_umask=os.umask(0o077);identity=None;parent_fd=None;owned_fd=None;tree=None
  try:
@@ -458,10 +470,12 @@ def doctor(prefix):
    policy(value)
  sdk={'status':'unconfigured','version_verified':False,'required_version':'1.30.0'}
  if config['sdk_python'] is not None:sdk_reference(config['sdk_python']);sdk['status']='interpreter_present'
+ bindings={name:('configured_not_probed' if operator_state is not None and operator_state.get(name) is not None else 'unconfigured')
+           for name in ('router','codex','orchestrator','scheduler','mailbox')}
  return {'status':'prepared','prefix':str(prefix),'profile':profile,'sdk':sdk,
          'policy':bundle.metadata(),'unconfigured_backends':[x for x in BACKENDS if x in unconfigured],
          'services_started':False,'services_probed':False,'network_used':False,'execution_ready':False,
-         'bindings':{name:('configured_not_probed' if operator_state is not None and operator_state.get(name) is not None else 'unconfigured') for name in ('router','codex','orchestrator','scheduler','mailbox')},
+         'bindings':bindings,'router_prerequisites':_router_prerequisites(bindings['router']),
          'ordinary_dependencies':{name:shutil.which(name) is not None for name in ('unshare','mount','setpriv','bwrap','systemd-run')},
          'cgroup_and_namespace_admission':'not_probed',
          'limitations':['No SDK/account/native version or service readiness probe','Only explicitly bound backends can dispatch; configured is not service readiness','No daemon, model or Router lifecycle was started']}
@@ -926,7 +940,7 @@ def main(argv=None):
  parser.add_argument('--dry-run',action='store_true');parser.add_argument('--config',type=Path,help='NEW standard config destination for explicit activate-config only')
  parser.add_argument('--single-ordinary-slot',action='store_true',help='Select one ordinary slot at NEW prefix preparation; retain all stock resource limits')
  parser.add_argument('--first-roundtrip',action='store_true',help='Prepare one stdio launcher config using the approved Codex and mailbox inputs')
- parser.add_argument('--router-setup',type=Path,help='Owner descriptor for a new normal GPU+CPU Router plan; never starts')
+ parser.add_argument('--router-setup',type=Path,help='Recommended for fresh GPU+CPU setup. Supply a private owner descriptor with one explicit gpu_model. Omit for an unbound prefix without Router staging.')
  parser.add_argument('--router-setup-sha256',help='Optional expected SHA256 of the private Router descriptor')
  parser.add_argument('--socket',type=Path);parser.add_argument('--model',action='append');parser.add_argument('--native',type=Path)
  parser.add_argument('--code-mode-host-source',type=Path);parser.add_argument('--code-mode-host',type=Path);parser.add_argument('--code-mode-host-sha256')
@@ -983,6 +997,9 @@ def main(argv=None):
    code=getattr(error,'code',None)
    if type(code) is not str or not re.fullmatch('[A-Z_]{1,80}',code):code='NATIVE_RECOVERY_UNCONFIRMED'
    print(code+'. Keep services stopped. Inspect with --dry-run before any further action.',file=sys.stderr)
+   return 1
+  if 'args' in locals() and args.action=='prepare' and (args.router_setup or args.router_setup_sha256 is not None):
+   print('LAF bootstrap unavailable. Check the NEW private prefix, mode-0600 descriptor and pin, host_policy, explicit gpu_model with positive num_gpu, and optional NPU directory. No install/start/repair was attempted.',file=sys.stderr)
    return 1
   print('LAF bootstrap unavailable. Use a NEW private prefix and inspect prerequisites; no install/start/repair was attempted.',file=sys.stderr);return 1
 

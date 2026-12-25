@@ -23,6 +23,7 @@
 # Modified 2026-11-20: release unused Flash residency through host reconciliation.
 # Modified 2026-11-20: fence the read-only Flash preparation phase before reservation.
 # Modified 2026-11-21: share Router profile identity validation with model setup.
+# Modified 2026-12-25: require VRAM residency for explicit GPU profiles.
 
 """Explicit Core backend: container-owned Flash, host-owned Ollama lifecycle.
 
@@ -685,6 +686,14 @@ class CoreBackends:
             except ServiceError:
                 self.models_verified = False
                 raise
+        if self.profiles is not None and options['num_gpu'] > 0:
+            # The same identity-checked row must show residency. This cannot
+            # establish where computation ran or authorize a second attempt.
+            size_vram = loaded[0].get('size_vram')
+            if type(size_vram) is not int or size_vram <= 0:
+                self.models_verified = False
+                raise ServiceError('GPU model VRAM residency unconfirmed')
+            guard()  # Cancellation or a generation change during /api/ps.
         if resource_token is not None:
             self.client.resource_call('execution_finish',instance=instance,request_id=str(uuid.UUID(job.id)),token=resource_token)
         return {'content': result['message'].get('content', ''),

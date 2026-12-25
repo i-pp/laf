@@ -19,6 +19,7 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2026-11-11: normal configured catalogs and explicit Flash policy.
+# Modified 2026-12-25: cover post-response residency and execution ownership.
 
 import copy
 import json
@@ -27,9 +28,10 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 from . import core_backends
-from .core import Controller, GIB, Job, ServiceError, validate_request
+from .core import Controller, GIB, Job, JobInterrupted, ServiceError, validate_request
 from .core_server import load_config, run_core
 from .server import Handler
 from .test_acceptance_profiles import CandidateLifecycle, profiles as acceptance, candidate as old_candidate
@@ -52,6 +54,7 @@ def selection(flash=False):
 class ConfiguredAPI:
     def __init__(self):
         self.calls, self.loaded = [], None
+        self.residency = {'size_vram': 1}
         self.tags = [{'name': p['reference'], 'digest': p['digest']} for p in profiles()]
     def __call__(self, path, body=None, **kwargs):
         self.calls.append((path, copy.deepcopy(body)))
@@ -60,6 +63,7 @@ class ConfiguredAPI:
         if path == '/api/generate': self.loaded = None;return {'done': True}
         if path == '/api/chat':
             self.loaded = next(copy.deepcopy(p) for p in self.tags if p['name'] == body['model'])
+            self.loaded.update(self.residency)
             return {'done': True, 'done_reason': 'stop', 'message': {'content': 'synthetic reply'}}
         raise AssertionError(path)
 
@@ -169,6 +173,78 @@ class ConfiguredProfileTests(unittest.TestCase):
         self.assertEqual([body['model'] for body in calls], [profiles()[0]['reference'], profiles()[1]['reference'], profiles()[0]['reference']])
         self.assertTrue(all(body['options']['num_ctx'] == 8192 and body['think'] is False for body in calls))
         self.assertEqual(client.calls.count('ensure'), 4)
+
+    def test_gpu_residency_is_strict_and_never_replays_or_switches(self):
+        invalid = (0, -1, True, False, 1.0, None, '1', '/private/SECRET', [], {})
+        for row in [{}] + [{'size_vram': v} for v in invalid]:
+            with self.subTest(row=row):
+                backend, client, api = configured();self.start(backend)
+                api.calls.clear();client.calls.clear()
+                api.residency = row
+                with self.assertRaisesRegex(ServiceError, '^GPU model VRAM residency unconfirmed$'):
+                    backend.generate(job(profiles()[1]['id']), lambda: None)
+                self.assertFalse(backend.health()['ready'])
+                self.assertEqual([p for p, _ in api.calls], ['/api/tags', '/api/chat', '/api/ps'])
+                self.assertEqual(api.calls[1][1]['model'], profiles()[1]['reference'])
+                self.assertEqual(client.calls, ['ensure'])
+                backend.process_factory.assert_not_called()
+
+    def test_zero_residency_is_terminal_and_stops_the_provider(self):
+        backend, client, api = configured();self.start(backend)
+        api.residency = {'size_vram': 0}
+        controller = Controller(backend, client.read_resources, start=False)
+        self.addCleanup(controller.close)
+        request = controller.submit({'model': backend.default_model, 'messages': job().messages})
+        controller.thread.start()
+        self.assertTrue(request.done.wait(5))
+        self.assertEqual(request.status, 'failed')
+        self.assertIsNone(request.result)
+        self.assertEqual(request.error, 'GPU model VRAM residency unconfirmed')
+        self.assertEqual(client.calls.count('stop'), 1)
+        self.assertEqual(sum(p == '/api/chat' for p, _ in api.calls), 1)
+        self.assertFalse(backend.health()['ready'])
+
+    def test_zero_gpu_layers_keep_existing_identity_checks_without_vram_requirement(self):
+        config = selection()
+        config['ollama_profiles'][1]['options']['num_gpu'] = 0
+        backend = core_backends.CoreBackends(config, '/config', CandidateLifecycle(),
+                                              namespace_probe=lambda: 'pid:[222]')
+        backend.api = api = ConfiguredAPI()
+        api.residency = {}
+        self.start(backend)
+        self.assertEqual(backend.generate(job(profiles()[1]['id']), lambda: None)['content'], 'synthetic reply')
+        self.assertEqual(next(b for p, b in api.calls if p == '/api/chat')['options']['num_gpu'], 0)
+
+    def test_residency_observation_cannot_finish_an_invalidated_execution(self):
+        for case in ('cancel', 'generation', 'zero', 'positive'):
+            with self.subTest(case=case):
+                config = dict(selection(), resource_admission_generation='a' * 64,
+                              resource_model_sha256={p['id']: p['digest'][7:] for p in profiles()})
+                client = CandidateLifecycle()
+                client.resource_call = Mock(side_effect=[{'instance':'owned'}, {'token':'reserved'}, {}])
+                backend = core_backends.CoreBackends(config, '/config', client, namespace_probe=lambda: 'pid:[222]')
+                api = ConfiguredAPI();request = job()
+                def observe(path, body=None, **kwargs):
+                    value = api(path, body, **kwargs)
+                    if path == '/api/ps' and value['models']:
+                        if case == 'cancel': request.cancel.set()
+                        if case == 'generation': backend.generation += 1
+                        if case == 'zero': value['models'][0]['size_vram'] = 0
+                    return value
+                backend.api = observe
+                self.start(backend)
+                expected = ['model_reserve', 'execution_reserve']
+                if case == 'positive':
+                    self.assertEqual(backend.generate(request, request.check_lifetime)['content'], 'synthetic reply')
+                    expected.append('execution_finish')
+                    client.resource_call.assert_called_with('execution_finish', instance='owned',
+                                                            request_id=str(uuid.UUID(request.id)), token='reserved')
+                else:
+                    with self.assertRaises(JobInterrupted if case == 'cancel' else ServiceError):
+                        backend.generate(request, request.check_lifetime)
+                    self.assertEqual(backend.resource_instances, {request.model:'owned'})
+                self.assertEqual([call.args[0] for call in client.resource_call.call_args_list], expected)
+                self.assertEqual(sum(p == '/api/chat' for p, _ in api.calls), 1)
 
     def test_manifest_changed_before_generation_never_loads(self):
         backend, _, api = configured();self.start(backend)

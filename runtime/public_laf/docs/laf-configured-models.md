@@ -23,6 +23,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 Modified 2026-11-21 to document the explicit CPU-only Router.
 Modified 2026-11-27 to distinguish model catalog, registry, engine, and Router observations.
+Modified 2026-12-25 to document the explicit GPU profile residency requirement.
 -->
 
 # Configured models and optional Flash
@@ -169,6 +170,14 @@ changed identity fails closed and clears readiness. Idle/unload evidence require
 an actual model list, not a falsey malformed value. Cancellation and the provider
 generation fence are rechecked before chat. The Controller's existing error path
 invokes the physical provider stop barrier.
+
+For normal and acceptance profiles with positive `num_gpu`, the same single
+row for the requested model must also report `size_vram` as an integer greater
+than zero. A missing, zero, negative or malformed value clears readiness and
+fails the job without returning its generated text, retrying or substituting a
+model. The separate CPU-only Router still requires zero. Positive residency
+means the engine reported model data in VRAM. Qualifying GPU computation
+requires separate evidence from the actual workload on the intended device.
 
 These comparisons validate observed engine identity, not a full weight-file
 rehash, signature, legal clearance or independent runtime attestation. Existing

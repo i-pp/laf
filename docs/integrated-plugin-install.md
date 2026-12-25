@@ -25,6 +25,7 @@ Modified 2026-11-21 to document the private 0.0.1 workspace package and Python r
 -->
 
 <!-- Modified 2026-11-22: identify third-party clients and link official private-workspace setup documentation. -->
+<!-- Modified 2026-12-25: put model choice before fresh GPU+CPU staging. -->
 
 # LAF integrated plugin: experimental source
 
@@ -72,12 +73,14 @@ and Codex workspace users are intended to select one **Local AI Fabric** entry
 with a single App reference. Assemble its 0.0.1 ZIP after the owner sets up the
 new host and verifies the App identity.
 
-1. Use the [private bootstrap](bootstrap.md#run-from-the-downloaded-source)
-   to prepare a fresh prefix. Use the [model setup guide](laf-model-management.md#model-setup-from-the-local-ai-fabric-plugin)
+1. Use the [model setup guide](laf-model-management.md#model-setup-from-the-local-ai-fabric-plugin)
    to select an installed model or explicitly acquire one for a persistent
-   store outside the plugin cache. For a CPU host, configure the
-   [CPU Router](laf-configured-models.md#explicit-cpu-only-router) and bind
-   its socket and model with `configure-router`. Configure and start the
+   store outside the plugin cache. For a fresh host, we recommend the
+   [GPU+CPU bootstrap](bootstrap.md#run-from-the-downloaded-source) with
+   `--router-setup` and that exact model in the owner descriptor. For CPU-only
+   operation, use bare `prepare` and the [CPU Router](laf-configured-models.md#explicit-cpu-only-router).
+   After owner acceptance, bind the Router socket and model with
+   `configure-router`. Configure and start the
    new [owner daemon](bootstrap.md#atomic-configuration-and-explicit-daemon-launch)
    through the same prefix where needed for Codex operations. Run the
    frontend locally with `launcher.py --config` and the prepared config.

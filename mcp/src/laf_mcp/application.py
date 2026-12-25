@@ -19,15 +19,37 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Modified 2026-11-25: report the connected Router provider mode without attesting hardware.
+# Modified 2026-12-25: summarize only bounded, already reported prerequisites.
 
 """Five Router tools. No lifecycle, provider, shell or model-management authority."""
 import hashlib
 import json
-from .contracts import ContractError,exact_fields,validate_submission,validate_catalog,HANDLE
+from .contracts import ContractError,exact_fields,validate_submission,validate_catalog,valid_model,HANDLE
 from .receipts import ReceiptError
 
 STATES={'queued','running','completed','failed','cancelled'}
 TERMINAL={'completed','failed','cancelled'}
+
+def _prerequisites(health,cap,mode,allowed):
+    # The standalone adapter has no host access. Compare only the latest
+    # reported sample against Core's reserve floors, never infer admission.
+    result={'ram_reserve':'unknown','vram_reserve':'unknown','allowed_model':'unknown',
+            'gpu_residency':'not_probed','gpu_execution':'not_probed'}
+    resources=health.get('resources')
+    if type(resources) is dict:
+        ram=resources.get('mem_available')
+        total,used=resources.get('vram_total'),resources.get('vram_used')
+        if type(ram) is int and 0<=ram<2**63:
+            result['ram_reserve']='met' if ram>=8*2**30 else 'below_minimum'
+        if (mode=='host-lifecycle' and type(total) is int and type(used) is int
+                and 0<total<2**63 and 0<=used<=total):
+            result['vram_reserve']='met' if total-used>=2*2**30 else 'below_minimum'
+    gpu=cap.get('gpu')
+    models=gpu.get('models') if type(gpu) is dict else None
+    if (type(models) is list and len(models)<=9 and all(valid_model(m) for m in models)
+            and len(set(models))==len(models)):
+        result['allowed_model']='advertised' if allowed.intersection(models) else 'none_advertised'
+    return result
 
 class Application:
     def __init__(self,router,receipts,allowed):
@@ -76,7 +98,7 @@ class Application:
                 if type(mode) is not str or mode not in ('cpu-only','host-lifecycle'):
                     mode='unknown'
                 return {'outcome':'OBSERVED','status':health['status'],'api_version':1,'atomic':False,
-                        'provider_mode':mode,
+                        'provider_mode':mode,'prerequisites':_prerequisites(health,cap,mode,self.allowed),
                         'npu_configured':npu.get('configured') is True,'npu_readiness_verified':False,
                         'hardware_attested':False,'automatic_retry':False}
             raise ContractError('unknown tool')
