@@ -31,7 +31,7 @@
 # Modified 2026-12-24: include isolated cold native device recovery.
 # Modified 2026-12-24: require 13 additional pool evidence regressions.
 # Modified 2026-12-25: include the Router prerequisite refusal regression.
-# Modified 2026-12-25: require the 18 synthetic shared-engine contract cases.
+# Modified 2026-12-25: require the 21 synthetic shared-engine contract cases.
 
 """Strict supplemental source checks with independent result/inventory refusal guards."""
 import json,sys,unittest
@@ -71,7 +71,7 @@ def main():
   selector=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_resource_policy'),28,runner)
   production=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap_production_policy'),36,runner)
   combined=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_combined_setup_resources'),12,runner)
-  shared_mock=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_shared_engine_mock'),18,runner)
+  shared_mock=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_shared_engine_mock'),21,runner)
  except ValueError as exc:print(json.dumps({'status':'failed','reason':str(exc)}));return 1
  print(json.dumps({'status':'passed','gate_oracles':gates,'source_cases':source,'codex_selection_cases':codex_selection,'bootstrap_cases':bootstrap,'binding_cases':bindings,'first_roundtrip_cases':first_roundtrip,'provider_feedback_cases':provider,'ordinary_feedback_cases':ordinary,'provider_history_cases':history,'test_isolation_cases':isolation,'resource_selector_cases':selector,'production_policy_cases':production,'combined_setup_cases':combined,'shared_engine_mock_cases':shared_mock,'bootstrap_scope':'source/tempfiles/fake native and peer; bounded stdlib copied doctor/config CLI children; no SDK/native/socket/service/model','scope':'source checks and isolated stdio/Unix-socket fixtures; fake Codex peer, SDK metadata, owner HTTP handler and controller; no real backend or service'}));return 0
 if __name__ == '__main__':

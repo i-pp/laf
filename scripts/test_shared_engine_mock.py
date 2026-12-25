@@ -208,6 +208,66 @@ class SharedTests(unittest.TestCase):
         self.assertEqual((fake.cancelled_id, fake.peer_until_ms), (key, 450))
         self.assertTrue(fake.fault)
 
+    def test_slot_loss_or_replacement_fences_all_clients(self):
+        for corrupt in (None, 'foreign'):
+            fake = engine(request_cancel=True)
+            owner, other = client(fake), client(fake)
+            key = owner.submit(request())
+            fake.slot = corrupt
+            # A separate claim must gate every client even before the owner reads.
+            with self.subTest(corrupt=corrupt):
+                for lane in (owner, other):
+                    with self.assertRaises(ServiceError):
+                        lane.submit(request())
+                with patch.object(fake, 'cancel') as cancel:
+                    owner.cancel(key)
+                    cancel.assert_not_called()
+                self.assertEqual(owner.receipt(key)['status'], 'uncertain')
+                self.assertIsNone(owner.receipt(key)['result'])
+                self.assertEqual(fake.slot, corrupt)
+                fake.slot = None
+                for lane in (owner, other, client(fake)):
+                    with self.assertRaises(ServiceError):
+                        lane.submit(request())
+                self.assertEqual(fake.dispatches, 1)
+
+    def test_lost_ack_after_slot_disappears_fences_all_clients(self):
+        fake = engine()
+        owner, other = client(fake), client(fake)
+        begin = fake.begin
+
+        def lost_ack(*args):
+            begin(*args)
+            fake.slot = None
+            raise TimeoutError()
+
+        with patch.object(fake, 'begin', lost_ack):
+            key = owner.submit(request())
+        self.assertEqual(owner.receipt(key)['status'], 'uncertain')
+        self.assertIsNone(owner.receipt(key)['result'])
+        for lane in (owner, other, client(fake)):
+            with self.assertRaises(ServiceError):
+                lane.submit(request())
+        self.assertEqual(fake.dispatches, 1)
+
+    def test_terminal_slot_loss_after_observation_fences_all_clients(self):
+        fake = engine()
+        owner, other = client(fake), client(fake)
+        key = owner.submit(request())
+
+        def lost_slot():
+            fake.slot = None
+            return Terminal(key, 'runner-1', 'completed')
+
+        with patch.object(fake, 'observe', lost_slot):
+            receipt = owner.receipt(key)
+        self.assertEqual(receipt['status'], 'uncertain')
+        self.assertIsNone(receipt['result'])
+        for lane in (owner, other, client(fake)):
+            with self.assertRaises(ServiceError):
+                lane.submit(request())
+        self.assertEqual(fake.dispatches, 1)
+
     def test_uncertain_cancellation_expiry_and_close_fence_all_clients(self):
         for event in ('cancel', 'expire', 'close'):
             fake = engine()

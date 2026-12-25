@@ -74,6 +74,9 @@ class SyntheticEngine:
         self.duration_ms = 100
         self.laf_until_ms = 0
         self.slot = None
+        # Separate admission claim and sticky fence from the simulated worker slot.
+        self.claimed_id = None
+        self.fenced = False
         self.dispatches = 0
         self.cancelled_id = None
         self.safety()
@@ -114,13 +117,20 @@ class SyntheticEngine:
         row.validate()
         return row == expected and row.size_vram <= self.resources['vram_used']
 
+    def available(self):
+        return not self.fenced and self.claimed_id is None and self.slot is None
+
+    def owns(self, request_id):
+        return not self.fenced and self.claimed_id == request_id and self.slot == request_id
+
     def begin(self, expected, job):
         # The caller holds the same lock through compare and claim. Expected
         # options and policy are predicates only. They never configure a runner.
         self.safety()
-        if (self.slot is not None or not self.matches(expected)
+        if (not self.available() or not self.matches(expected)
                 or self.now_ms >= round(job.deadline * 1000)):
             raise ServiceError('atomic resident claim refused')
+        self.claimed_id = job.id
         self.slot = job.id
         self.dispatches += 1
         self.laf_until_ms = max(self.now_ms, self.peer_until_ms) + self.duration_ms
@@ -131,7 +141,7 @@ class SyntheticEngine:
         return Terminal(self.slot, self.rows[0].runner_generation, 'completed')
 
     def cancel(self, request_id):
-        if self.request_cancel is True and self.slot == request_id:
+        if self.request_cancel is True and self.owns(request_id):
             self.cancelled_id = request_id
             self.laf_until_ms = self.now_ms
             return Terminal(request_id, self.rows[0].runner_generation, 'cancelled')
@@ -161,7 +171,7 @@ class SharedMockClient:
         created = engine.now_ms / 1000
         model, messages, limit, timeout = validate_request(body, (self._expected.profile['id'],))
         with engine.lock:
-            if self._closed or engine.slot is not None:
+            if self._closed or not engine.available():
                 raise ServiceError('LAF slot unavailable')
             self._jobs = {key: job for key, job in self._jobs.items()
                           if not job.done.is_set() or created - job.created <= 600}
@@ -169,11 +179,15 @@ class SharedMockClient:
                 raise ServiceError('receipt capacity reached')
             self._preflight()
             job = Job(model, messages, limit, created + timeout, created=created)
+            before_dispatch = engine.dispatches
             try:
                 engine.begin(self._expected, job)
-                job.status = 'running'
+                if not engine.owns(job.id):
+                    self._finish(job, 'uncertain')
+                else:
+                    job.status = 'running'
             except Exception:
-                if engine.slot != job.id:
+                if engine.available() and engine.dispatches == before_dispatch:
                     raise
                 self._finish(job, 'uncertain')
             finally:
@@ -182,6 +196,8 @@ class SharedMockClient:
             return job.id
 
     def _finish(self, job, status):
+        if not self._engine.owns(job.id):
+            status = 'uncertain'
         job.status = status
         if status == 'completed':
             job.result = {'content': 'synthetic', 'finish_reason': 'stop'}
@@ -189,13 +205,19 @@ class SharedMockClient:
             job.error = 'LAF terminal unconfirmed, slot fenced'
         else:
             job.error = status
-        if status != 'uncertain':
+        if status == 'uncertain':
+            self._engine.fenced = True
+        else:
             self._engine.slot = None
+            self._engine.claimed_id = None
         job.done.set()
 
     def _update(self, job, cancel):
         engine = self._engine
         if job.done.is_set():
+            return
+        if not engine.owns(job.id):
+            self._finish(job, 'uncertain')
             return
         try:
             self._preflight()
@@ -215,7 +237,7 @@ class SharedMockClient:
                 reply = engine.observe()
                 if reply is None:
                     return
-            if (engine.slot != job.id or type(reply) is not Terminal or reply.request_id != job.id
+            if (not engine.owns(job.id) or type(reply) is not Terminal or reply.request_id != job.id
                     or reply.runner_generation != self._expected.runner_generation
                     or reply.status not in ('completed', 'failed', 'cancelled')):
                 self._finish(job, 'uncertain')

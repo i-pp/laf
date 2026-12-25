@@ -171,7 +171,8 @@ selected synthetic atomic warm-runner contract. It checks exact model manifest,
 profile, generation, server-owned policy, positive reported GPU residency and
 existing resource checks. The owner of the synthetic engine is separate from
 the owner of a LAF receipt. A timeout or ambiguous terminal result fences the
-LAF slot; it does not stop the engine or replay a request.
+LAF slot with a separate sticky admission fence, even if the observed worker
+slot is lost or replaced; it does not stop the engine or replay a request.
 
 Ordinary Ollama HTTP requests, a resident-model snapshot, and the runner
 selector do not establish an atomic no-load/no-reload lease. The production
@@ -182,7 +183,7 @@ Run the bounded test inventory with the existing mandatory isolation guard:
 
 ```sh
 python3 -I -B scripts/source_test_isolation.py --suite focused \
-  --module test_shared_engine_mock --expected-tests 18
+  --module test_shared_engine_mock --expected-tests 21
 ```
 
 The mock clock exercises peer queue latency, deadline expiry, local success
