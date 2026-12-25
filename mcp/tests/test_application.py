@@ -20,6 +20,7 @@
 
 # Modified 2026-11-25: check reported Router provider modes without extra calls.
 
+# Modified 2026-12-25: verify bounded prerequisites from existing status requests.
 import tempfile,pathlib,json,unittest,os
 from unittest.mock import MagicMock, patch
 from laf_mcp.application import Application
@@ -48,6 +49,43 @@ class CatalogTests(unittest.TestCase):
   self.f = Fake()
   self.r = MagicMock(spec=Receipts)
   self.a = Application(self.f, self.r, {'flash'})
+
+ def test_status_reserve_thresholds_and_allowed_model_are_independent_of_readiness(self):
+  gib=2**30
+  for code,status,ram,used,models,ram_state,vram_state,model in (
+      (503,'not_ready',8*gib,6*gib,['flash'],'met','met','advertised'),
+      (200,'ready',8*gib-1,6*gib,['private-id'],'below_minimum','met','none_advertised'),
+      (200,'ready',8*gib,6*gib+1,[],'met','below_minimum','none_advertised')):
+   with self.subTest(status=status,ram=ram,used=used):
+    health={'status':status,'gpu':{'provider_mode':'host-lifecycle','ollama_selected':'private-id'},
+            'resources':{'mem_available':ram,'vram_total':8*gib,'vram_used':used},'fault':'SECRET'}
+    capabilities={'api_version':1,'gpu':{'models':models},'npu':{'configured':False}}
+    with patch.object(self.f,'request',side_effect=[(code,health),(200,capabilities)]) as request:
+     result=self.a.call('laf_router_status',{})
+    self.assertEqual([c.args for c in request.call_args_list],[('GET','/health'),('GET','/v1/capabilities')])
+    self.assertEqual(result['status'],status)
+    self.assertEqual(result['prerequisites'],{'ram_reserve':ram_state,'vram_reserve':vram_state,
+                     'allowed_model':model,'gpu_residency':'not_probed','gpu_execution':'not_probed'})
+    self.assertFalse(result['hardware_attested']);self.assertFalse(result['automatic_retry'])
+    self.assertNotIn('SECRET',str(result));self.assertNotIn('private-id',str(result))
+  self.assertEqual(self.r.mock_calls, [])
+
+ def test_status_never_promotes_missing_malformed_or_cpu_evidence(self):
+  for mode,ram,total,used,models in (
+      ('host-lifecycle',None,None,None,None),('host-lifecycle',True,2**32,False,['flash']*2),
+      ('host-lifecycle',2**63,2**63,0,['flash']*10),('host-lifecycle',-1,1,2,[{}]),
+      ('host-lifecycle',1.0,2**32,-1,'/private/SECRET'),('cpu-only',None,2**32,0,None),
+      ('/private/SECRET','SECRET',2**32,0,['/private/SECRET'])):
+   with self.subTest(mode=mode,ram=ram):
+    health={'status':'ready','gpu':{'provider_mode':mode,'size_vram':1,'gpu_execution':'verified'},
+            'resources':{'mem_available':ram,'vram_total':total,'vram_used':used,'path':'/private/SECRET'}}
+    cap={'api_version':1,'gpu':{'models':models}}
+    with patch.object(self.f,'request',side_effect=[(200,health),(200,cap)]):
+     result=self.a.call('laf_router_status',{})
+    self.assertEqual(result['prerequisites'],{'ram_reserve':'unknown','vram_reserve':'unknown',
+                     'allowed_model':'unknown','gpu_residency':'not_probed','gpu_execution':'not_probed'})
+    self.assertNotIn('SECRET',str(result));self.assertFalse(result['hardware_attested'])
+  self.assertEqual(self.r.mock_calls, [])
 
  def test_models_observe_empty_and_different_catalog_limits(self):
   standard = {'context_limit': 8192, 'max_output_tokens': 1024, 'max_large_models_loaded': 1}

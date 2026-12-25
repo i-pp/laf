@@ -23,6 +23,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 -->
 
 <!-- Modified 2026-11-25: explain the observed Router provider mode. -->
+<!-- Modified 2026-12-25: document bounded prerequisite observations. -->
 
 # Connect a local MCP client to LAF
 
@@ -135,10 +136,16 @@ packaging does not authorize installing the plugin or editing a host's config.
 - `laf_router_models` lists the catalog intersected with the allowlist. It does
   not treat a listed model as ready or installed.
 - `laf_router_status` reports separate non-atomic health/capability observations.
-  `provider_mode` is the connected Router's reported setup: `cpu-only`,
-  `host-lifecycle`, or `unknown` for a legacy or unrecognized response. It does
-  not prove GPU use. `not_ready` remains not ready; GPU readiness does not
-  attest NPU execution.
+  The Router reports `provider_mode` as `cpu-only` or `host-lifecycle`. An
+  unrecognized or missing mode becomes `unknown`. Under `prerequisites`,
+  `ram_reserve` and `vram_reserve` compare the last reported sample with
+  8 GiB of available RAM and 2 GiB of free VRAM (`met`, `below_minimum` or
+  `unknown`). Only host-lifecycle samples contribute VRAM evidence.
+  `allowed_model` reports whether the capabilities list includes an allowed
+  model (`advertised`, `none_advertised` or `unknown`). These observations
+  cannot establish model fit, installation or job admission. Both
+  `gpu_residency` and `gpu_execution` remain `not_probed` by status, even
+  when `ready`. NPU configuration also leaves execution unverified.
 - `laf_router_submit_job` requires `attempt_id`, `model` and 1-32 role/content text messages.
   Optional output/deadline bounds retain Router limits. It makes at most one POST.
 - `laf_router_get_job` accepts the returned opaque `handle`, not an arbitrary

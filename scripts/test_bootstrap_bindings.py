@@ -20,6 +20,7 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2026-11-13: original operator-binding and protected-copy regressions.
+# Modified 2026-12-25: verify Router diagnostics never probe or replace a binding.
 
 """Offline operator-binding and native-snapshot boundaries; never run a native."""
 from contextlib import ExitStack
@@ -76,6 +77,18 @@ class BindingTests(unittest.TestCase):
   self.assertEqual(value['router']['socket'],str(self.socket));self.assertEqual(value['router']['models'],['raw-router'])
   self.assertEqual(len(value['router']['socket_identity']),6);self.assertNotIn('router',load_unconfigured(self.runtime))
   self.assertIsNone(value['codex']);self.assertFalse(list((self.prefix/'receipts').iterdir()))
+  before=self.marker.read_bytes()
+  checked=boot.doctor(self.prefix)
+  report=checked['router_prerequisites']
+  self.assertEqual(checked['bindings']['router'],'configured_not_probed')
+  self.assertEqual(report['binding'],'configured_not_probed')
+  self.assertEqual(report['model_allowlist'],'configured_not_probed')
+  self.assertEqual(report['router_readiness'],'not_probed')
+  self.assertEqual(report['gpu_execution'],'not_probed')
+  self.assertFalse(checked['services_probed'])
+  self.assertNotIn('raw-router',json.dumps(report));self.assertNotIn(str(self.parent),json.dumps(report))
+  with self.assertRaises(ValueError):self.router()
+  self.assertEqual(before,self.marker.read_bytes())
  def test_configure_dry_runs_preserve_exact_source_and_marker(self):
   before=self.marker.read_bytes();self.assertEqual(self.codex(dry_run=True)['status'],'planned')
   self.assertEqual(self.router(dry_run=True)['status'],'planned');self.assertEqual(before,self.marker.read_bytes())

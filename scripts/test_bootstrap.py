@@ -20,6 +20,7 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2026-11-12: integrated source-tree archive preparation.
+# Modified 2026-12-25: check sanitized Router prerequisites at the CLI.
 
 """NEW-prefix bootstrap tests: offline source/tempfiles only, no auth or starts."""
 from contextlib import ExitStack
@@ -496,6 +497,15 @@ class RouterSetupTests(unittest.TestCase):
  def test_router_default_prepare_binds_only_config_in_own_stage(self):
   code,result=self.invoke('--dry-run',include_sha=True)
   self.assertEqual(code,0);self.assertFalse(self.prefix.exists())
+  prerequisites=result['router_prerequisites']
+  self.assertEqual(prerequisites['host_policy'],'validated')
+  self.assertEqual(prerequisites['gpu_model'],'validated')
+  self.assertEqual(prerequisites['binding'],'unconfigured')
+  for field in ('model_installed','provider_image','gpu_devices','ram_reserve','vram_reserve',
+                'router_readiness','gpu_residency','gpu_execution'):
+   self.assertEqual(prerequisites[field],'not_probed')
+  for private in (str(self.root),'owner-reference','fixture-private','synthetic-owner','sha256:'):
+   self.assertNotIn(private,json.dumps(prerequisites))
   self.assertEqual(result['router_setup']['npu_status'],'configured_unverified')
   self.assertTrue(result['router_setup']['npu_enabled'])
   self.assertEqual(result['router_setup']['binding'],'deferred')
@@ -503,6 +513,7 @@ class RouterSetupTests(unittest.TestCase):
   self.assertEqual(code,0);self.assertEqual(result,unpinned);self.assertFalse(self.prefix.exists())
   code,result=self.invoke()
   self.assertEqual(code,0);self.assertFalse(result['services_started'])
+  self.assertEqual(result['router_prerequisites'],prerequisites)
   self.assertFalse(result['network_used']);self.assertFalse(result['execution_ready'])
   p=result['router_setup'];self.assertEqual(p['mode'],'gpu+cpu')
   self.assertEqual(p['model'],'owner-reference')
@@ -518,6 +529,24 @@ class RouterSetupTests(unittest.TestCase):
   backend=json.loads((self.prefix/'runtime/private_codex/.runtime/main/unconfigured-backends.json').read_text())
   self.assertIn('router',backend['unconfigured'])
   self.assertIsNone(json.loads((self.prefix/'plugin.json').read_text())['router_socket'])
+  # Project an accepted endpoint identity without opening a socket. Exercise
+  # the real binding writer and doctor against this newly staged tree.
+  identity=(1,2,os.getuid(),1,3,os.getuid())
+  args=('--socket',p['router_socket'],'--model',p['model'])
+  with patch('laf_mcp.router.Router._check_identity',return_value=identity):
+   code,_=self.invoke(*args,action='configure-router',descriptor=False)
+   self.assertEqual(code,0)
+  before=tree_snapshot(self.prefix)
+  code,checked=self.invoke(action='doctor',descriptor=False)
+  self.assertEqual(code,0)
+  report=checked['router_prerequisites']
+  self.assertEqual(report['binding'],'configured_not_probed')
+  self.assertEqual(report['model_allowlist'],'configured_not_probed')
+  self.assertEqual(report['router_readiness'],'not_probed')
+  self.assertEqual(report['gpu_execution'],'not_probed')
+  self.assertNotIn(p['model'],json.dumps(report));self.assertNotIn(str(self.root),json.dumps(report))
+  self.assertEqual(self.invoke()[0],1)
+  self.assertEqual(tree_snapshot(self.prefix),before)
  def test_router_off_does_not_open_npu_and_omits_endpoint(self):
   self.owner.update(npu_enabled=False,npu_host_dir='/not/verified')
   self.descriptor_bytes()
@@ -535,6 +564,21 @@ class RouterSetupTests(unittest.TestCase):
   p=result['router_setup'];self.assertTrue(p['npu_enabled']);self.assertEqual(p['npu_status'],'unavailable')
   self.assertEqual(p['mode'],'gpu+cpu')
   self.assertNotIn('npu_socket',json.loads(Path(p['core_config']).read_text()))
+ def test_missing_or_invalid_required_prerequisites_are_sanitized(self):
+  for key in ('host_policy','gpu_model','devices','digest','num_gpu','reference'):
+   with self.subTest(key=key):
+    self.owner=json.loads(self.original)
+    if key in ('host_policy','gpu_model'):del self.owner[key]
+    elif key=='devices':self.owner['host_policy']['core']['devices']=[]
+    elif key=='num_gpu':self.owner['gpu_model']['options'][key]=True
+    else:self.owner['gpu_model'][key]='/private/SECRET'
+    self.descriptor_bytes()
+    for flags in (('--dry-run',),()):
+     self.assert_cli_rejected_without_prefix(*flags)
+     self.assertIn('gpu_model',self.stderr)
+     self.assertLess(len(self.stderr),320)
+     for private in (str(self.root),'owner-reference','synthetic-owner','SECRET','sha256:'):
+      self.assertNotIn(private,self.stderr)
  def test_router_bad_inputs_leave_no_prefix(self):
   for expected in (self.invoke('--dry-run',descriptor=False,include_sha=True),
                    self.invoke('--dry-run',digest='0'*64,include_sha=True),
@@ -576,6 +620,11 @@ class RouterSetupTests(unittest.TestCase):
  def test_legacy_prepare_remains_deny_all_and_has_no_router_setup(self):
   code,result=self.invoke(include_sha=False,descriptor=False)
   self.assertEqual(code,0);self.assertNotIn('router_setup',result)
+  code,checked=self.invoke(action='doctor',descriptor=False)
+  self.assertEqual(code,0)
+  self.assertEqual(checked['router_prerequisites']['binding'],'unconfigured')
+  self.assertEqual(checked['router_prerequisites']['model_allowlist'],'unconfigured')
+  self.assertEqual(checked['router_prerequisites']['gpu_execution'],'not_probed')
   self.assertFalse((self.prefix/'router').exists())
   backend=json.loads((self.prefix/'runtime/private_codex/.runtime/main/unconfigured-backends.json').read_text())
   self.assertEqual(backend,{'schema':1,'unconfigured':list(bootstrap.BACKENDS)})

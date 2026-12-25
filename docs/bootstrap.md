@@ -25,6 +25,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-11-22: confirm the Codex model ID before the first binding. -->
 <!-- Modified 2026-12-24: document opt-in cold native device recovery. -->
 <!-- Modified 2026-12-24: describe the retained pipeline pool generation requirement. -->
+<!-- Modified 2026-12-25: lead with explicit GPU+CPU staging and offline diagnostics. -->
 
 # Prepare a new private LAF runtime
 
@@ -45,15 +46,35 @@ The frontend independently requires MCP SDK1.30.0 when it is actually launched.
 Choose a NEW private prefix whose parent already exists. Do not put runtime
 state in the source tree or a Codex plugin cache.
 
+For a fresh setup, **start with GPU+CPU**. Prepare the [owner descriptor](#stage-a-new-normal-gpucpu-router)
+first. Choose one installed local model explicitly and pin its manifest.
+Set `OWNER_DESCRIPTOR` to the absolute path of that private file.
+
 ```sh
 PREFIX="$HOME/laf-runtime"
 SDK_PYTHON="$HOME/.local/share/laf-sdk-1.30.0/venv/bin/python"
 BOOT=runtime/integration/laf_bootstrap.py
 
-python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" --dry-run
-python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON"
+python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" \
+  --router-setup "$OWNER_DESCRIPTOR" --dry-run
+```
+
+Review the plan and `router_prerequisites`. The host policy and model checks
+validate descriptor fields only. Device access, installed images and weights,
+memory reserves, service readiness, VRAM residency and GPU execution remain
+`not_probed`. To pin the same descriptor bytes, include
+`--router-setup-sha256 "$REVIEWED_SHA256"` in both commands.
+
+```sh
+python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" \
+  --router-setup "$OWNER_DESCRIPTOR"
 python3 -B "$PREFIX/runtime/integration/laf_bootstrap.py" doctor --prefix "$PREFIX"
 ```
+
+For an unbound runtime without staged Router files, omit `--router-setup` and
+its pin from both commands. This is the compatible bare `prepare` path. Use it
+for an existing accepted Router or the separate [CPU-only setup](laf-configured-models.md#explicit-cpu-only-router).
+Choose the path before creating the prefix.
 
 `prepare` refuses an existing prefix. It copies real runtime source and the
 tracked resource/scheduler policies, creates0700 directories and0600 files, and
@@ -69,13 +90,6 @@ is silently substituted. Prepare a fresh prefix with the intended interpreter;
 there is no in-place update command in this version.
 
 ## Stage a new normal GPU+CPU Router
-
-An owner setting up a new split Router can pass an explicit, reviewed descriptor
-to the same `prepare` command. This prepares configuration only, not a working
-Router or a clean-host installer. A plain `prepare`, existing bindings and the
-[explicit CPU-only path](laf-configured-models.md#explicit-cpu-only-router) are
-unchanged. This setup route does not configure a CPU-only or cloud fallback.
-A successful setup does not verify GPU execution.
 
 The owner-only mode-0600 JSON descriptor contains:
 - `host_policy`: the existing [normal HostSupervisor policy](laf-host-supervisor.md#host-configuration-contract)
@@ -97,19 +111,11 @@ The owner-only mode-0600 JSON descriptor contains:
   GPU+CPU setup. An explicitly supplied malformed or unprotected path is an
   error. A configured path does not prove NPU readiness.
 
-```sh
-python3 -B "$BOOT" prepare --prefix "$PREFIX" --sdk-python "$SDK_PYTHON" \
-  --router-setup "$OWNER_DESCRIPTOR" --dry-run
-```
-
-Supply `--router-setup-sha256 "$REVIEWED_SHA256"` only if you want to pin the
-exact descriptor bytes across separate calls.
-
-After review, omit `--dry-run` for the exact same new prefix. The operation
-stages private `router/host.json`, `router/core.json` and their new runtime/state
-directories alongside the normal bootstrap files. It never changes existing Router
-settings, starts a service,
-checks hardware, loads models or binds the frontend. The owner must separately
+The [preparation commands](#run-from-the-downloaded-source) above stage
+private `router/host.json`, `router/core.json` and their new runtime/state
+directories alongside the normal bootstrap files. Preparation never changes
+existing Router settings, starts a service, checks hardware, downloads or loads
+models, selects a fallback or binds the frontend. The owner must separately
 qualify the exact image, fixed private mounts, devices and prerequisites before
 using the prepared configuration. After accepting the running Router, use the
 existing socket and raw model shown by preparation with `configure-router`.
@@ -595,6 +601,10 @@ never include this private prefix/configuration in a plugin upload or archive.
 ## What is ready, and what is not
 
 Doctor reads the prepared files without opening databases or contacting services.
+Its `router_prerequisites` reports the binding and model allowlist as
+`unconfigured` until the owner binds the accepted Router. After binding,
+`configured_not_probed` means that the private binding record passed validation.
+Doctor does not infer the running provider or GPU use from staged files.
 It validates the private runtime anchor and pinned policy and reports static
 interpreter/tool presence. SDK version, account availability, Linux namespace/
 cgroup admission and service readiness remain unprobed. `execution_ready=false`
