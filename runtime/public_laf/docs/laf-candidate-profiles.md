@@ -162,3 +162,32 @@ Historical host acceptance drivers and their source/evidence manifests are not
 included in this standalone source draft. Run the current explicit suite from
 [the root README](../README.md); a Python test pass does not establish real model
 provenance, runtime acceptance or P0 completion.
+
+## Synthetic shared-engine contract (not an available backend)
+
+The shared-engine experiment is deliberately unbound from the production Core
+and from every real provider. The in-memory client accepts only an explicitly
+selected synthetic atomic warm-runner contract. It checks exact model manifest,
+profile, generation, server-owned policy, positive reported GPU residency and
+existing resource checks. The owner of the synthetic engine is separate from
+the owner of a LAF receipt. A timeout or ambiguous terminal result fences the
+LAF slot; it does not stop the engine or replay a request.
+
+Ordinary Ollama HTTP requests, a resident-model snapshot, and the runner
+selector do not establish an atomic no-load/no-reload lease. The production
+configuration therefore rejects shared mode and there is no real dispatch
+path in this experiment. The exclusive, CPU-only and NPU modes are unchanged.
+
+Run the bounded test inventory with the existing mandatory isolation guard:
+
+```sh
+python3 -I -B scripts/source_test_isolation.py --suite focused \
+  --module test_shared_engine_mock --expected-tests 18
+```
+
+The mock clock exercises peer queue latency, deadline expiry, local success
+versus simulated fallback, local-only routing, identity/option drift and
+cancellation/uncertainty. It is a deterministic interleaving simulation, not
+an actual concurrent workload, live CACT trial or GPU computation witness.
+A trusted atomic warm-only operation and current owner profile must be
+established before any real integration is eligible for separate acceptance.
