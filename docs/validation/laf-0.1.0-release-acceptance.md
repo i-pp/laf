@@ -22,13 +22,49 @@ All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for 
 Scope: This notice applies only to the project-authored metadata or documentation in this exact file. External material it describes retains its separate terms.
 -->
 
+<!-- Modified 2026-12-31: separate December observations and outstanding release gates from the original handoff. -->
+
 # LAF 0.1.0 release acceptance for issue #61
+
+## Acceptance status on 2026-12-31
+
+**Issue #61 remains open.** The December 26 and 30 checks used the same
+LAF source candidate, `caafdf1fa24ce0bb7e1ddb146d362b2fb906986f`. They
+verified different parts of the release procedure.
+
+- **2026-12-30 - Native discovery (#60).** In a clean, offline disposable
+  VM, Codex 0.180.0 enabled LAF 0.1.0 from the local marketplace. The
+  cache and copied runtime matched the 460-member source ZIP. MCP SDK
+  1.30.0 and the native loader each discovered all 29 tools. The only
+  description difference was the uniform native attribution suffix.
+  Neither client called a tool. See the [archive digest, protocol checks
+  and execution limits](../codex-install.md#native-discovery-on-2026-12-30).
+- **2026-12-26 - Both directions on the same private App.** Two real
+  exchanges reached terminal results on the existing App. ChatGPT read
+  back the result of a task sent to Codex. Codex read back the answer
+  to a mailbox request sent to ChatGPT. Earlier history was retained
+  offline. It was not migrated into the online service.
+- **2026-12-24 - CPU-only transport.** A separate historical run verified
+  transport from both ChatGPT and Codex. It does not establish operation
+  on the current candidate, a shared GPU+CPU profile or model quality.
+
+Model registration is partial (#43). Both clients still need to complete
+and read back Router jobs on the same GPU+CPU profile (#44, #61). The
+managed update that preserves state remains unverified (#60). Release
+acceptance requires the integrated checks on one candidate and binding
+(#61).
+
+[Issue #80](https://github.com/i-pp/laf/issues/80) defers NPU integration
+to 0.2.0. NPU remains optional for 0.1.0. Preserve existing disabled
+settings such as `"npu_enabled": false`.
+
+## Historical handoff of 2026-12-13
 
 Added 2026-12-13. Development handoff for `laf-0.1.0-dev` at
 `fa80c5a55ef7c9ac4ed1f0fcb0a43c5dd1734ade`. Live actions below require separate
 owner authorization. Entra and OAuth are deferred.
 
-## Evidence on hand
+### Evidence on hand
 
 - The issue handoff records separate live witnesses for ChatGPT sending work
   to Codex and Codex sending a mailbox question to ChatGPT. These apply to
@@ -50,7 +86,7 @@ owner authorization. Entra and OAuth are deferred.
   pure configuration and synthetic ZIP checks with no service, socket,
   SDK execution, model or publication operations.
 
-## Live acceptance gates
+### Live acceptance gates
 
 1. **Identify and discover one candidate.** Record the source commit, reviewed
    host archive SHA-256, owner prefix and binding digest, and the existing
@@ -141,7 +177,7 @@ Once the applicable path is verified and authorized, start with fresh sessions
 and the read-only catalog checks before any writes or runtime update. Check
 Router readiness before Router jobs and before accepting the integrated release.
 
-## Focused offline selection
+### Focused offline selection
 
 Run these existing `unittest` methods from a private scratch HOME with
 `TMPDIR` pointing to the same scratch directory and `scripts/` on the import

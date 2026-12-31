@@ -187,13 +187,19 @@ setup; no IdP registration or publication is implied by these source checks.
 
 ## Isolated installed runner
 
-Build a new source-only archive and use the supported
-[Codex marketplace installation](codex-install.md#codex-local-marketplace-option)
-with a new isolated HOME/CODEX_HOME and plugin cache. Activate the new private
-HOME/.config/laf/plugin.json there. Preserve global configuration and existing
-runtime state. Record the installed cache path, archive hash and native version.
-Check the actual loader's plugin/installed and mcpServerStatus/list results.
-Installation or 29 schemas alone is not backend acceptance.
+<!-- Modified 2026-12-31: clarify native home isolation and owner selection for the Codex canary. -->
+
+Build a new source-only archive and use a new private `HOME` and plugin cache.
+Before the first native [Codex marketplace command](codex-install.md#codex-local-marketplace-option),
+an explicitly configured `CODEX_HOME` must already exist as an empty directory
+owned by the operator with mode `0700`. Do not reuse an existing user's home,
+Codex home or plugin cache.
+
+Activate the new private `$HOME/.config/laf/plugin.json`. Preserve global
+configuration and existing runtime state. Record the installed cache path,
+archive hash and native version. Check the actual loader's `plugin/installed`
+and `mcpServerStatus/list` results. Installation or 29 schemas alone is not
+backend acceptance.
 
 The runner below uses the installed .mcp.json command through an actual MCP
 SDK client. It checks all archive/cache bytes, copied runtime source, version
@@ -217,8 +223,11 @@ The paths are explicit operator selections, not portable defaults:
 The evidence directory must already be owner-only 0700. Journals are private
 0600 append-only files with an exclusive process lock. Redirect stdout/stderr
 to new private files and retain exit statuses. These can contain model outputs
-and local locators; do not commit or publish them. A zero inspection exit means
-observations were recorded, not that backend execution passed.
+and local locators. Do not commit or publish them.
+
+The `inspect` canary reads `laf_router_status` and `codex_capabilities`.
+It selects neither a model nor an effort. A zero exit confirms that
+observations were recorded. Backend execution remains unverified.
 
 Before inference, coordinate with the service owner and verify readiness, an
 idle queue, no active job, ownership and a quiet resource window. The runner
@@ -230,18 +239,26 @@ providers: select only the exact model authorized for this window.
       --archive "$ARCHIVE" --installed-root "$INSTALLED" --home "$ACCEPT_HOME" \
       --journal "$EVIDENCE/local.jsonl"
 
+For the Codex canary, the owner must query `codex_models_list` on the active
+LAF connection and follow `next_cursor` when present. Choose one current row
+with `selectable: true`. Set `CODEX_MODEL_ID` to its exact `model` value and
+`CODEX_EFFORT` to one exact member of that same row's
+`supported_reasoning_efforts`.
+
     "$SDK_PYTHON" -B "$RUNNER" codex --workspace exact-approved-workspace \
-      --model gpt-6.1-sol --effort max \
+      --model "$CODEX_MODEL_ID" --effort "$CODEX_EFFORT" \
       --archive "$ARCHIVE" --installed-root "$INSTALLED" --home "$ACCEPT_HOME" \
       --journal "$EVIDENCE/codex.jsonl"
+
+Before starting a new thread, the runner reads the paginated catalog again.
+It stops before `codex_thread_start` if it cannot finish pagination within
+its bound, the model is no longer selectable or the row lacks that effort.
 
 The local canary requests 16 output tokens, a 30-second Router deadline and a
 45-second client wait. Codex requests one harmless response with a 160-second
 client wait; its configured daemon deadline remains authoritative. Complete
-startup plus one action is bounded by 200 seconds. Before new work, the runner
-fetches the provider catalog and refuses an unavailable model/effort. Here max
-is the exact advertised string, not an alias or entitlement claim. Stored
-selection and acknowledged context/turn forwarding are verified separately.
+startup plus one action is bounded by 200 seconds. The runner verifies the
+stored selection and acknowledged context/turn forwarding separately.
 Provider internal effort, billing and quota are not verified.
 
 Each journal pins one candidate/configuration and reserves random identifiers
