@@ -32,6 +32,17 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 LAF source candidate, `caafdf1fa24ce0bb7e1ddb146d362b2fb906986f`. They
 verified different parts of the release procedure.
 
+- **2026-12-31 - Metadata refresh (partial #60 evidence).** During an
+  authorized idle check on the existing non-shared App, the Refresh
+  control reported success. The December 26 runtime was unchanged. The
+  29 unique visible tool names and the split of 17 Read and 12 Write
+  matched the previous catalog. A fresh ordinary Chat composer selected
+  the same App. The original conversation retained the synthetic result
+  headings and App references. Read-only comparisons of logical records
+  in the ledger and mailbox detected no changes. This metadata-only
+  refresh did not test a changed package or migration using original IDs.
+  The check did not observe complete tool contracts in fresh sessions
+  on both clients or propagation of changed metadata.
 - **2026-12-30 - Native discovery (#60).** In a clean, offline disposable
   VM, Codex 0.180.0 enabled LAF 0.1.0 from the local marketplace. The
   cache and copied runtime matched the 460-member source ZIP. MCP SDK
@@ -166,16 +177,23 @@ owner authorization. Entra and OAuth are deferred.
    evidence alongside the exact source revision, package digest, required CI
    and reviews. Keep protected main, tagging and publication separate.
 
-The managed 29-tool candidate and state-preserving update remain open. The
-smallest next step is to confirm the supported in-place metadata refresh for
-the existing Cloud App with the owner or support. OpenAI documents a
-[Refresh flow for directly connected custom MCP servers](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata);
-the documented workspace control also depends on permission and a working
-connection. Do not infer that the Refresh control for a direct connection is
-available on a private plugin, or publish a plugin to get this control.
-Once the applicable path is verified and authorized, start with fresh sessions
-and the read-only catalog checks before any writes or runtime update. Check
-Router readiness before Router jobs and before accepting the integrated release.
+**Issue #60 remains open.** The December 31 check established a supported
+in-place metadata refresh for this App only. OpenAI documents a
+[Refresh flow for directly connected custom MCP servers](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata).
+The workspace control requires permission and a working connection. Do not
+assume other private plugins have this control or publish a plugin to get it.
+
+The next step is to test a reviewed candidate with a catalog or runtime
+change through the same owner-approved route on the same App. Start with
+read-only catalog checks in fresh sessions before any writes or runtime
+update. As gate 3 requires, sample records before the update. Afterward,
+verify all 29 exact tool contracts in fresh ChatGPT and Codex sessions
+and read back the sample using the original IDs. Confirm that settings
+and installed models remain unchanged without downloading weights again.
+A second refresh of unchanged metadata cannot establish a state-preserving
+update. Check Router readiness independently before running Router jobs.
+Issue #61 still requires all integrated checks on the same candidate and
+binding.
 
 ### Focused offline selection
 
