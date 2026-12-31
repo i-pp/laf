@@ -23,6 +23,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 -->
 
 <!-- Modified 2026-11-22: identify the third-party client and distinguish source-preview and component versions. -->
+<!-- Modified 2026-12-31: record the 2026-12-30 offline SDK and native discovery checks separately from earlier runs. -->
 
 # Install the experimental LAF plugin in Codex
 
@@ -267,12 +268,49 @@ Choose this OR direct MCP registration, not both, to avoid duplicate tools.
 The marketplace is local source and has no account/app binding. Installation
 copies source into Codex's plugin cache; it neither provisions the daemon nor
 installs SDKs/models. Never edit the cache as the development source.
-The completed check below used the actual Codex loader and MCP SDK, not only
-metadata inspection. Neither that discovery result nor installation alone
-establishes that all advertised tools' backend actions work.
+Both discovery checks below used the actual Codex loader and MCP SDK.
+Installation and discovery alone do not establish that the advertised
+tools' backend actions work.
 
 See [provider catalog and reasoning-effort selection](codex-model-selection.md)
 for the added read-only tool and immutable input settings.
+
+## Native discovery on 2026-12-30
+
+A clean, disposable VM ran offline with Codex 0.180.0 from the
+signature-verified official Linux x86_64 distribution and MCP SDK 1.30.0.
+The LAF install archive `laf-0.1.0-source.zip` for commit
+`caafdf1fa24ce0bb7e1ddb146d362b2fb906986f` contained 460 members and had
+SHA-256 `274ed596a25467e83c23ddd32d515cd80c78a115c44b36eee6cb2a6365dc47c2`.
+This is the digest of that LAF-built archive, not a GitHub-generated
+source-code ZIP or tarball. It predates and excludes the present
+documentation edits.
+
+The check ran `prepare --dry-run`, then `prepare` and the installed `doctor`.
+All 460 files in the plugin cache and all source files copied into the
+prepared runtime matched their archive counterparts byte for byte.
+
+- **MCP SDK over stdio.** The `initialize` response reported
+  `serverInfo.version` `0.1.0` and `protocolVersion` `2025-11-25`.
+  The client called `list_tools()` (`tools/list`). All 29 tools matched
+  the expected names, descriptions, `inputSchema` and `annotations` exactly.
+  The terminal `nextCursor` was `null`.
+- **Native Codex loader.** The only outer RPCs were `initialize`,
+  `initialized`, `plugin/installed` and an unfiltered `mcpServerStatus/list`.
+  The local marketplace showed `laf@laf-experimental` enabled at version
+  `0.1.0`. All 29 names, `inputSchema` values and `annotations` matched
+  exactly. Each description differed only by the same known attribution
+  suffix added by Codex. The response had `toolsError: null` and no next
+  cursor.
+
+The two checks made zero tool calls. Codex warned that it did not create
+helper aliases because `CODEX_HOME` was under the harness's `TMPDIR`.
+System Bubblewrap was absent from the guest's `PATH`. Codex reported using
+its bundled Bubblewrap. Workspace and helper execution remain unverified.
+
+The run used no account or login and involved no inference, Router or
+provider. It did not exercise managed installation or updates. Release
+acceptance remains open.
 
 ## Completed local loader and discovery evidence
 
@@ -322,7 +360,7 @@ policy, auth, model and owner-socket prerequisites. A fresh online install-only
 check is separate from provisioning all working backends on another host.
 8-16 GB VRAM hardware acceptance and backend execution are not established here.
 
-The commands were checked against the installed CLI's `--help`; the completed
-loader/discovery check has the exact historical scope above. These examples are
+The commands were checked against the installed CLI's `--help`. Each loader
+check covers only its recorded client and archive. These examples are
 not an instruction to alter an existing host automatically. No private tool output,
 credentials, model output or SDK binary is included in this source package.
