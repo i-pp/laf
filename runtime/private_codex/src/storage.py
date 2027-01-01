@@ -165,6 +165,8 @@ def migrate_workspaces(db, path):
 
 def rollback_database(path, backup_name):
     """Restore only if no Phase 2 data or changes would be discarded."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(path)
     path = Path(path).resolve()
     backup = path.parent / "db-backups" / backup_name
     if not path.is_file() or backup.parent.is_symlink() or Path(backup_name).name != backup_name or backup.is_symlink() or not backup.is_file():
@@ -214,6 +216,8 @@ def rollback_database(path, backup_name):
 
 class Store:
     def __init__(self, path):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(path)
         self.path = Path(path).resolve()
         self.db = sqlite3.connect(self.path, timeout=5)
         self.db.row_factory = sqlite3.Row

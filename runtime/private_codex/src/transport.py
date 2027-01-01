@@ -51,6 +51,8 @@ class Process:
     """Own one process group; drain both pipes and bound JSONL frame size."""
 
     def __init__(self, argv, *, cwd, env, log=None, raw_output=False, on_observed=None, context=None, resources=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(cwd)
         self.log = log
         self.on_provider_message = None
         self.before_turn_send = None

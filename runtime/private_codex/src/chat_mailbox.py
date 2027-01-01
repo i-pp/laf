@@ -116,6 +116,8 @@ class Mailbox:
         return root, allowed, policy_sha256
 
     def __init__(self, runtime, *, fixed_slot=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime)
         self._fixed_slot = None
         if fixed_slot is None:
             self.root, self.allowed, self.policy_sha256 = self.policy_snapshot(runtime)

@@ -30,6 +30,8 @@ from transport import Process, redact
 class Daemon:
     def __init__(self, root, binary=None, *, worker_factory=None, development=False,
                  allow_codex_pipeline=False, pipeline_factory=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(root)
         self.settings = (scheduler.configuration(codex_pipeline=True) if allow_codex_pipeline
                          else scheduler.configuration())
         self.runner = Runner(root, binary, development=development)
@@ -585,6 +587,8 @@ def _daemon_child_environment(binary, *, allow_codex_pipeline=False):
 
 
 def foreground(root, binary=None, serve_argv=None, *, development=False, allow_codex_pipeline=False):
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     settings = (scheduler.configuration(codex_pipeline=True) if allow_codex_pipeline
                 else scheduler.configuration())
     from isolation import prepare
@@ -647,6 +651,8 @@ if __name__ == "__main__":
     parser.add_argument("--codex")
     parser.add_argument('--allow-codex-pipeline', action='store_true')
     args = parser.parse_args()
+    from runtime_scope import require_unmanaged
+    require_unmanaged(args.runtime)
     os.umask(0o077)
     verify_self_limits(allow_codex_pipeline=args.allow_codex_pipeline)
     raise SystemExit(Daemon(args.runtime, args.codex, development=args.development_poc, allow_codex_pipeline=args.allow_codex_pipeline).run())

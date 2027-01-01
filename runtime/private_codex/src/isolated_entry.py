@@ -13,6 +13,8 @@ import sys
 
 
 def main():
+    from runtime_scope import require_unmanaged
+    require_unmanaged(sys.argv[1])
     root = Path(sys.argv[1]).resolve()
     access, auth, binary = sys.argv[2:5]
     if access not in ["read-only", "workspace-write"] or auth not in ["auth", "no-auth"]:

@@ -52,6 +52,8 @@ class _LegacyDispatch:
 
 class StdioRouterAdapter(LegacyAdapter):
     def __init__(self,root,*,router_app,first_roundtrip=False,**legacy_options):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(root, legacy_options.get('runtime_project_root'))
         self._request_gate=DrainGate()
         self._legacy_lock=threading.RLock()
         self._audit_lock=threading.RLock()

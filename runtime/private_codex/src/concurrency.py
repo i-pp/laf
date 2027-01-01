@@ -25,6 +25,8 @@ def identifier(value):
 
 def lease(path, shared=False, *, wait=False):
     """Acquire immediately, or retry nonblocking admission for at most 50 ms."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(path)
     path = Path(path)
     if path.parent.is_symlink():
         raise ValueError("Lease directory must not be a symlink")

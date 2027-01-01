@@ -68,7 +68,34 @@ def read_config(path):
   return decode(data)
  finally:os.close(fd)
 
+# Modified 2027-01-01: refuse the reserved private layout before SDK exec.
+# This portable boundary must not import code from the supplied prefix.
+def check_unmanaged(path):
+ path=Path(path).absolute();resolved=path.resolve()
+ for anchor in (path,resolved):
+  if '.laf-managed-v1' in anchor.parts:raise ConfigError('Managed generation execution is blocked')
+  for root in (anchor,*anchor.parents):
+   try:(root/'runtime/private_codex/.runtime/main/managed-generation-denied.json').lstat()
+   except (FileNotFoundError,NotADirectoryError):pass
+   else:raise ConfigError('Managed generation execution is blocked')
+   if not ((root/'runtime/private_codex/src/daemon.py').is_file() and (root/'runtime/private_codex/.runtime/main').is_dir()):continue
+   # The source package can also contain an ordinary public plugin.json.
+   # Inspect only bounded regular metadata for the explicit refusal signal.
+   try:fd=os.open(root/'plugin.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+   except OSError:continue
+   try:
+    info=os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0,os.getuid()) or not 0<info.st_size<=32768:continue
+    raw=os.read(fd,32769)
+    if len(raw)!=info.st_size:continue
+    try:value=decode(raw)
+    except (ValueError,RecursionError):continue
+    if isinstance(value,dict) and (value.get('schema')==3 or value.get('profile')=='managed-generation'):
+     raise ConfigError('Managed generation execution is blocked')
+   finally:os.close(fd)
+
 def arguments(value,root):
+ check_unmanaged(root)
  if isinstance(value,dict) and value.get('profile')=='first-roundtrip':
   if type(value.get('schema')) is not int or value['schema']!=2 or set(value)!=FIRST_ROUNDTRIP_KEYS:
    raise ConfigError('Explicit first-roundtrip schema2 configuration required')
@@ -110,6 +137,7 @@ def arguments(value,root):
 def check_operator_path(text):
  if not isinstance(text,str) or not text.startswith('/') or '\0' in text or len(text)>4096 or any(x in ('','..','.') for x in text.split('/')[1:]):
   raise ConfigError('Invalid absolute operator path')
+ check_unmanaged(text)
 
 def check_bootstrap_anchor(source,project,runtime):
  if (any(source.parts[i:i+2]==('plugins','cache') for i in range(len(source.parts)-1))
@@ -137,6 +165,7 @@ def main(argv=None):
  args=parser.parse_args(argv)
  try:
   root=Path(__file__).resolve().parent
+  check_unmanaged(args.config)
   config=read_config(args.config)
   command=arguments(config,root);check_entrypoint(command)
   if args.check:

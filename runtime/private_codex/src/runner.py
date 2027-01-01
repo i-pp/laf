@@ -46,6 +46,8 @@ class PreTurnCancelled(Exception):
 
 class Runner:
     def __init__(self, root, binary=None, *, launcher=launch, resource_limits=None, development=False):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(root)
         development_poc.configure(root, development)
         self.development = development
         allowed = PROJECT / ".runtime"
@@ -567,7 +569,6 @@ class Runner:
 
 
 def main():
-    os.umask(0o077)
     parser = argparse.ArgumentParser(description="Codex task runner with guarded resource admission")
     parser.add_argument("--development-poc", action="store_true", help="Explicit disposable bwrap PoC mode")
     parser.add_argument("--runtime", type=Path, default=PROJECT / ".runtime")
@@ -634,6 +635,12 @@ def main():
     rollback = sub.add_parser("db-rollback")
     rollback.add_argument("backup_name")
     args = parser.parse_args()
+    from runtime_scope import require_unmanaged
+    try:
+        require_unmanaged(args.runtime)
+    except ValueError as error:
+        parser.error(str(error))
+    os.umask(0o077)
     # Keep all writable state inside this project's dedicated test/runtime area.
     if (PROJECT / ".runtime").is_symlink():
         parser.error("The project runtime directory must not be a symlink")

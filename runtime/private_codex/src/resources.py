@@ -113,6 +113,8 @@ def violation(stats, limits):
 
 class Control:
     def __init__(self, root, limits, execution_id=None, *, scheduler_storage=False):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(root)
         self.root = Path(root)
         self.limits = policy(limits)
         self.scheduler_storage = scheduler_storage

@@ -15,6 +15,8 @@ MAX_RESPONSE = 4 * 1024**2
 
 
 def endpoint(root, create=False):
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     base = Path('/run/user') / str(os.getuid())
     for parent in [base, *base.parents]:
         if parent.is_symlink(): raise ValueError("Unsafe runtime directory ancestry")

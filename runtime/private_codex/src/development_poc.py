@@ -14,6 +14,8 @@ MARKER = "development-poc.json"
 
 
 def configure(root, enabled=False):
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     root = Path(root).expanduser().absolute()
     marker = root / MARKER
     if not enabled:

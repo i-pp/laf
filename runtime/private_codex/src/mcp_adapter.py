@@ -23,7 +23,7 @@ from codex_pipeline import (TOOLS as PIPELINE_TOOLS, PipelineError,
 from control_socket import request
 from local_principal import LocalPrincipal, OAuthPrincipal, current_local_principal
 from notification_outbox import NotificationError
-from runtime_scope import resolve_project_root, runtime_path
+from runtime_scope import require_unmanaged, resolve_project_root, runtime_path
 from storage import STATES
 from scheduler import TASK_WAIT_REASONS
 from verification import normalize_acceptance
@@ -173,6 +173,7 @@ class Adapter:
                  shared_tool_adapter=None, allow_shared_tools_http=False,
                  shared_tools_principal=None, runtime_project_root=None,
                  backend_state_sha256=None):
+        require_unmanaged(root, runtime_project_root)
         self.runtime_project_root = resolve_project_root(runtime_project_root)
         self.root = runtime_path(root, project_root=self.runtime_project_root)
         backend_state, backend_raw = load_state(self.root)
@@ -788,13 +789,14 @@ def main():
     parser.add_argument('--laf-bootstrap-bindings', action='store_true',
                         help='Use one explicit bootstrap binding snapshot; no raw Router options')
     args = parser.parse_args()
-    os.umask(0o077)
     pipeline = None
     legacy_adapter = None
     shared_tools_principal = None
     cleanup_attempted = False
     adapter = None
     try:
+        require_unmanaged(args.runtime, args.runtime_project_root, args.laf_router_state, args.laf_router_socket)
+        os.umask(0o077)
         if args.allow_laf_router:
             if (args.transport != 'http' or not args.allow_existing_tools
                     or (not args.laf_bootstrap_bindings

@@ -228,6 +228,8 @@ def build_router_application(*, socket_path, state_directory, models, socket_ide
                              binding_runtime=None, binding_sha256=None):
     """Operator-only startup configuration; never sourced from tool arguments."""
     from pathlib import Path
+    from runtime_scope import require_unmanaged
+    require_unmanaged(binding_runtime, state_directory, socket_path)
     from laf_mcp.application import Application
     from laf_mcp.router import Router
     from laf_mcp.receipts import Receipts

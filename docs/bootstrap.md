@@ -652,3 +652,65 @@ system, configured backend actions, account/model readiness or live deployment.
 Resource observations were sampled, not proof of zero pressure or attribution
 to a particular process. Later documentation-only additions are not a rerun of
 their whole-source ZIP.
+
+## Managed generation inspection (#60, deny-only)
+
+The private `runtime/integration/laf_managed.py` command reserves the path
+component `.laf-managed-v1`. Use the trusted source package that prepared each
+generation, with Python 3.12 or later and `-B`. The existing bootstrap CLI and
+the 29-tool integrated profile remain separate. No managed command starts a
+frontend, daemon, provider or model.
+
+* `prepare --prefix P` requires a new owner directory and a new generation.
+  P must be an absolute protected path ending in
+  `.laf-managed-v1/<32 lowercase hex digits>`. Choose a disposable private
+  parent outside the package, plugin cache and all existing installations.
+  Reuse the same owner directory only with `prepare --prefix Q --owner-pin H`,
+  a different new generation and the first result's `evidence.owner_pin`.
+  Preparation takes an exclusive nonblocking lock. It never creates a missing
+  lock in an existing owner directory. An interrupted preparation can leave
+  an unusable private tree. There is no automatic retry, reuse or repair.
+* The new schema 3 `plugin.json` identifies the managed profile, owner,
+  generation and source digest. A separate private runtime denial marker
+  contains the same source-bound profile metadata and is pinned in preflight.
+  Its private runtime contains the exact
+  integration and private Codex sources, policy and unconfigured binding.
+  The independent public Router and service programs are omitted. There is
+  no SDK selection or activation command for this profile.
+* `preflight --prefix P --receipt-pin R` holds the existing common shared
+  lock through read-only validation and rechecks. It always exits 1 with
+  `status=blocked` and `execution_ready=false`. Only an exact match reports
+  `selector_verified=true` and `MANAGED_EXECUTION_DISABLED`. Missing evidence,
+  contention, PREPARED, a retired generation, drift or ambiguity cannot
+  authorize execution. No selector or receipt is issued by the product.
+
+The offline test peer supplies two private, single-link 0600 files beside
+`common.lock`. `selector.json` is exactly the preparation evidence object
+(`schema` 1, `owner_pin`, `generation`, `generation_pin`). `receipt.json` is
+the same object plus `phase` equal to `COMMITTED` and `selector_pin` equal to
+the selector file pin. Both use sorted compact JSON, without a trailing
+newline. A file pin is SHA-256 of the canonical JSON array containing
+`backend_state.file_identity` and the hex SHA-256 of the raw bytes. R is the
+independently retained receipt file pin. A reader cannot prove a producer
+performed durable writes or determine freshness from the files alone.
+See `scripts/test_managed_generation.py` for the bounded, fsynced fixture.
+The owner inventory is limited to 125 generation directories and those three
+control files. The generation pin covers the entire fresh layout, including
+file and directory identities. Extra state, including any ledger, is refused.
+
+The reserved layout blocks normal entry even if a marker or backend binding
+disappears. Explicit managed profile metadata and the independently pinned
+private runtime denial marker each also refuse after a simple prefix rename.
+The guard checks the executing project and supplied paths, but preflight still
+requires the original protected owner root and pins. Removing both signals and
+renaming a copy can make it indistinguishable from an intentionally unmarked
+legacy installation; arbitrary modified copies, mount aliases and independent
+legacy executables are outside this supported contract. In particular, unmanaged
+e9b101e has no such fence. Leave old prefixes untouched.
+
+The shared-lease test pauses a preflight worker during a bounded drain.
+Managed execution is disabled because a timed-out frontend drain can leave
+work running, and ownership through daemon children, standalone exec and
+provider cleanup has not been established. No switching, crash reconciliation,
+rollback, legacy adoption, or transfer of settled or unsettled history is
+supported. This inspection does not qualify production handoff.

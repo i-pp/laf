@@ -97,6 +97,8 @@ def _verified(root, settings, raw):
 @contextmanager
 def controller(root, args, *, argv=None):
     """Resource-only CLI boundary; direct unbounded Runner APIs still refuse."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     if not required(args):
         yield None
         return
