@@ -22,6 +22,7 @@
 # Modified 2027-01-02: bounded test-only stdio and shared lease witnesses.
 # Modified 2027-01-02: disposable unresolved claims and restart decisions.
 # Modified 2027-01-02: exercise private product v2 transactions and observation.
+# Modified 2027-01-02: interrupt initial owner preparation and first selection.
 """Disposable owner files. Only the test peer supplies v1 selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -1501,6 +1502,14 @@ class ManagedOwner(unittest.TestCase):
             self.command(args)
         self.assertEqual(before, self.snapshot())
 
+    def assert_denied(self, target, receipt_pin):
+        OwnerFixture.check(self, receipt_pin, prefix=target)
+        with ExitStack() as stack:
+            for name in ('subprocess.Popen', 'os.execve', 'os.execvpe', 'socket.socket.bind',
+                         'socket.socket.connect', 'sqlite3.connect'):
+                stack.enter_context(patch(name, side_effect=AssertionError('Unexpected runtime effect')))
+            Managed.assert_entries_blocked(self, target)
+
     def test_product_reopen_and_retained_receipts(self):
         self.select_a(child=True)
         self.assertEqual(self.command(self.read_a, 'selected', child=True), self.one)
@@ -1533,12 +1542,7 @@ class ManagedOwner(unittest.TestCase):
             status = 'retired' if index == 1 else 'selected'
             read = self.command(self.request(two, 2, target), status, child=True)
             self.assertEqual(read, dict(two, status=status))
-            self.assertFalse(managed.preflight(target, receipt_pin=two['receipt_pin'])['selector_verified'])
-            with ExitStack() as stack:
-                for name in ('subprocess.Popen', 'os.execve', 'os.execvpe', 'socket.socket.bind',
-                             'socket.socket.connect', 'sqlite3.connect'):
-                    stack.enter_context(patch(name, side_effect=AssertionError('Unexpected runtime effect')))
-                Managed.assert_entries_blocked(self, target)
+            self.assert_denied(target, two['receipt_pin'])
         self.assertEqual(before, self.snapshot())
         self.refused(self.read_a, self.a, self.b, self.request(two, 1), self.request(two, 2))
 
@@ -1694,31 +1698,86 @@ class ManagedOwner(unittest.TestCase):
             self.assertEqual(count, fail_at)
             self.refused(self.b, self.read_a, self.a)
 
-    def test_process_loss_after_each_durable_boundary(self):
-        # Exit immediately after file or parent sync, including before the
-        # final receipt pin could be returned. No product fault switch.
+    def exit_after_sync(self, args, target, *, after):
+        # Match the synced descriptor, even when a directory is synced several
+        # times. Unbuffered stdout makes any premature pin visible to the parent.
         program = """
 import os, runpy, sys
-remaining = int(sys.argv.pop(1))
-sys.argv.pop(0)
+target, marker = sys.argv[1:3]
+del sys.argv[:3]
 sys.path.insert(0, os.path.dirname(sys.argv[0]))
 sync = os.fsync
 def interrupt(fd):
-    global remaining
     sync(fd)
-    remaining -= 1
-    if not remaining:
+    if os.path.exists(marker) and os.path.samefile(fd, target):
         os._exit(71)
 os.fsync = interrupt
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
-        for boundary in range(1, 9):
-            self.select_a()
-            child = subprocess.run([sys.executable, '-I', '-B', '-c', program, str(boundary),
-                                    self.script, *self.b], capture_output=True, timeout=60)
-            self.assertEqual((child.returncode, child.stdout, child.stderr), (71, b'', b''))
-            self.refused(self.b, self.read_a, self.a)
-            self.command(self.read_a, child=True)
+        child = subprocess.run([sys.executable, '-I', '-B', '-u', '-c', program, target,
+                                after, self.script, *args], stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=60)
+        self.assertEqual((child.returncode, child.stdout, child.stderr), (71, b'', b''))
+
+    def refused_after_exit(self, *commands, candidates, receipt_pin=None):
+        before = self.snapshot()
+        for args in commands:
+            self.command(args, child=True)
+        for target in candidates:
+            self.assert_denied(target, receipt_pin)
+        self.assertEqual(before, self.snapshot())
+
+    def test_process_loss_during_owner_prepare(self):
+        for receipt in (False, True):
+            with self.subTest(receipt=receipt):
+                self.paths()
+                prepare = ['owner-prepare', *self.base]
+                initial = self.anchor / '0.json'
+                if receipt:
+                    self.exit_after_sync(prepare, self.anchor, after=initial)
+                    self.assertEqual(json.loads(initial.read_bytes())['sequence'], 0)
+                else:
+                    self.exit_after_sync(prepare, self.owner, after=self.first / 'workspace')
+                    self.assertFalse(initial.exists())
+                self.assertEqual(self.second.exists(), receipt)
+                candidates = (self.first, self.second) if receipt else (self.first,)
+                for target in candidates:
+                    self.assertTrue((target / 'plugin.json').is_file())
+                # No generation, receipt or current pins were acknowledged.
+                args = [*self.base, '--sequence', '1', '--operation-id', '1' * 32,
+                        '--generation', self.first.name]
+                self.refused_after_exit(prepare, ['owner-inspect', *args], ['owner-select', *args],
+                                        candidates=candidates)
+
+    def test_process_loss_during_first_owner_select(self):
+        for receipt in (False, True):
+            with self.subTest(receipt=receipt):
+                self.prepare()
+                prepared = self.control / '1.prepared.json'
+                final = self.anchor / '1.json'
+                record = final if receipt else prepared
+                self.exit_after_sync(self.a, record.parent, after=record)
+                self.assertEqual(json.loads(prepared.read_bytes())['phase'], 'PREPARED')
+                self.assertEqual((self.control / '1.selector.json').exists(), receipt)
+                self.assertEqual((self.control / '1.committed.json').exists(), receipt)
+                if receipt:
+                    self.assertEqual(json.loads(final.read_bytes())['phase'], 'COMMITTED')
+                else:
+                    self.assertFalse(final.exists())
+                self.refused_after_exit(self.request(self.zero, 1, self.first), self.a,
+                                        candidates=(self.first, self.second),
+                                        receipt_pin=self.zero['receipt_pin'])
+
+    def test_process_loss_after_each_durable_boundary(self):
+        for kind in ('prepared', 'selector', 'committed', 'receipt'):
+            for parent in (False, True):
+                with self.subTest(kind=kind, parent=parent):
+                    self.select_a()
+                    record = (self.anchor / '2.json' if kind == 'receipt'
+                              else self.control / f'2.{kind}.json')
+                    self.exit_after_sync(self.b, record.parent if parent else record, after=record)
+                    self.refused(self.b, self.read_a, self.a)
+                    self.command(self.read_a, child=True)
 
 
 if __name__ == '__main__':

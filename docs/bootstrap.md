@@ -29,6 +29,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2027-01-02: delimit the offline shared-lease stdio witness. -->
 <!-- Modified 2027-01-02: delimit the offline unresolved-claim witness. -->
 <!-- Modified 2027-01-02: document private v2 owner selection and receipt custody. -->
+<!-- Modified 2027-01-02: specify tested owner process interruption points. -->
 
 # Prepare a new private LAF runtime
 
@@ -814,3 +815,12 @@ operation, delete partial evidence or repair a lock. There is no recovery or
 rollback command. This assumes a trusted owner UID and filesystem sync and
 locking semantics. It provides no protection against a malicious owner and
 no proof of runtime quiescence, data migration or service readiness.
+
+Offline tests stop a child immediately after real `fsync` calls. During
+preparation they stop after syncing the owner root for A, before B exists,
+or after syncing D for `0.json`. During the first selection they stop after
+syncing `control-v2` for `1.prepared.json` or D for `1.json`. In each case
+the child returns no pins. Fresh processes refuse inspection and retries
+with missing or previously acknowledged pins, and existing candidates
+remain blocked. The second selection covers both file and parent syncs
+for all four records. These tests cover process loss, not power failure.
