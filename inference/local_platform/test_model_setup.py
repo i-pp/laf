@@ -24,6 +24,7 @@
 
 """Offline onboarding regressions using synthetic official metadata and engine state."""
 
+# Modified 2027-01-02: distinguish reviewed and current model-card revisions.
 from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 import io
@@ -163,6 +164,36 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(asset["artifact_identity"]["verification"], "reviewed_tag_match")
         self.assertEqual(asset["artifact_identity"]["reviewed_manifest_digest"], DIGEST)
         self.assertEqual(asset["artifact_identity"]["reviewed_model_card_revision"], CARD["sha"])
+
+    def test_reviewed_manifest_match_keeps_historical_card_revision_distinct(self):
+        # A matching exact artifact does not review a later model card.
+        current = {**CARD, "sha": "d" * 40}
+        reviewed = self.reviewed_pin()
+
+        def documents(host, path, media):
+            if host == model_setup.HUB:
+                return json.dumps(current).encode(), None
+            return self.documents(host, path, media)
+
+        with patch.object(model_setup, "REVIEWED_TAG_PINS", {MODEL: reviewed}), \
+             patch.object(model_setup, "_get", side_effect=documents) as get, \
+             patch.object(model_setup, "OllamaHTTP", side_effect=AssertionError("engine")), \
+             patch.object(cli, "request", side_effect=AssertionError("Router")):
+            rc, result = self.invoke("reviewed-artifacts")
+        self.assertEqual(rc, 0, result)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(result["catalog_status"], "reviewed_tag_matches")
+        self.assertEqual([result[key] for key in ("installed", "selectable", "loaded")],
+                         ["not_queried"] * 3)
+        asset, = result["artifacts"]
+        self.assertEqual(asset["public_model"]["revision"], current["sha"])
+        identity = asset["artifact_identity"]
+        self.assertEqual(identity["reviewed_model_card_revision"], reviewed.model_card_revision)
+        self.assertNotEqual(asset["public_model"]["revision"], identity["reviewed_model_card_revision"])
+        self.assertEqual(identity["reviewed_manifest_digest"], DIGEST)
+        self.assertEqual(identity["reviewed_runtime_evidence"], "fixture")
+        self.assertEqual(identity["review_url"], reviewed.review_url)
+        self.assertFalse(self.conf.exists())
 
     def test_raw_tag_drift_blocks_reviewed_offer_but_not_owner_explicit_refresh(self):
         self.setup_custom()
