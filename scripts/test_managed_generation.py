@@ -1280,6 +1280,7 @@ class ManagedClaim(LeaseFixture):
         self.claim.unlink()
         create(self.history, b'{}')
         self.restart('unverified')
+        self.check(self.proof)
 
     def test_claim_exclusive_and_read_only_after_loss(self):
         self.begin()

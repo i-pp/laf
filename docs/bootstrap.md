@@ -736,7 +736,10 @@ process lives. File locks alone cannot preserve uncertainty across a crash.
 A separate test-only fixture appends an unresolved claim before the fixed
 pipe peer is allowed to issue its synthetic request. File and directory sync
 precede dispatch. The observer retains independent record pins; the peer
-exits before dispatch, after the effect, or after the terminal response.
+exits before dispatch, after receiving the response without forwarding it
+to the observing parent, or after forwarding that response before settlement.
+The latter two both have a completed synthetic effect; this does not witness
+loss before the peer itself receives the terminal response.
 After the last shared FD closes, an independent exclusive observation can
 classify the retained claim, but cannot issue or replay a request. Missing,
 partial, mismatched and unverified records also refuse any new work. Exact
