@@ -723,7 +723,12 @@ The tests use independent nonblocking exclusive opens to check contention.
 
 A drain timeout can return status 1 while a worker is still active. The
 witness retains its lock until the workers join, the client is reaped and
-adapter cleanup is confirmed. A lost reply gives no permission to replay.
+both in-memory adapter resources are confirmed closed. A partial-close
+fixture leaves the secondary stream open after closing the audit stream.
+Unresolved reap, join or close conditions
+prevent final settlement; independent safe cleanup steps are still attempted.
+The final pin recheck precedes FD close; settlement errors are reported,
+not treated as success. A lost reply gives no permission to replay.
 These observations cover only the known fixture resources while the test
 process lives. File locks alone cannot preserve uncertainty across a crash.
 

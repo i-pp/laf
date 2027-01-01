@@ -37,7 +37,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / d) for d in ('runtime/integration', 'runtime/private_codex/src',
@@ -588,11 +588,62 @@ def start_peer(parent, mode, lock=None):
 
 
 def reap_peer(child):
-    if child.poll() is None:
-        child.kill()
-        child.wait(timeout=5)
+    failures = []
+    try:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        if child.returncode is None:
+            failures.append('peer_not_reaped')
+    except Exception:
+        failures.append('peer_reap_error')
+    # A failed reap must not skip independent pipe cleanup.
     for stream in (child.stdin, child.stdout, child.stderr):
-        stream.close()
+        try:
+            stream.close()
+        except Exception:
+            failures.append('peer_stream_close_error')
+    if failures:
+        raise AssertionError('Unresolved fixture peer cleanup: ' + ', '.join(failures))
+
+
+def cleanup_fixture(adapter, child, transport, settle):
+    # Test-only best effort: report uncertainty, attempt independent cleanup,
+    # and do not even attempt the final lease release after an unresolved step.
+    failures = []
+    if adapter is not None:
+        try:
+            adapter.release.set()
+        except Exception:
+            failures.append('worker_release_error')
+    if child is not None:
+        try:
+            reap_peer(child)
+        except Exception:
+            failures.append('peer_cleanup_unconfirmed')
+    joined = transport is None
+    if transport is not None:
+        try:
+            joined = transport.join_workers(5)
+        except Exception:
+            failures.append('worker_join_error')
+        if not joined:
+            failures.append('worker_join_unconfirmed')
+    if joined and adapter is not None and not adapter.closed:
+        try:
+            adapter.fail_close = False
+            if not adapter.close(timeout=1):
+                failures.append('adapter_close_unconfirmed')
+        except Exception:
+            failures.append('adapter_close_error')
+    if not failures:
+        try:
+            if not settle():
+                failures.append('settlement_unconfirmed')
+        except Exception:
+            failures.append('settlement_error')
+    if failures:
+        raise AssertionError('Unresolved fixture cleanup: ' + ', '.join(failures))
 
 
 class MemoryAdapter:
@@ -606,6 +657,7 @@ class MemoryAdapter:
         self.finished = []
         self.initialized = self.ready = False
         self.audit = io.BytesIO()
+        self.secondary = io.BytesIO()
         self.tools = tool_definitions(chat_mailbox=True, codex_pipeline=True, experiments=True)
         # Use the existing descriptor composition only. No backend or runtime.
         self.catalog = CompositeSharedTools(self, self, server_info=SERVER_INFO)
@@ -644,6 +696,7 @@ class MemoryAdapter:
                 if not self.release.wait(15):
                     raise TimeoutError('Fixture release missing')
             self.audit.write(b'observed')
+            self.secondary.write(b'observed')
             self.finished.append(identifier)
             result = dict(content=[dict(type='text', text='synthetic')])
         else:
@@ -654,8 +707,10 @@ class MemoryAdapter:
         if not self.catalog.close(timeout=timeout):
             return False
         if self.fail_close:
-            # Even a closed audit stream does not prove complete cleanup.
-            raise OSError('Synthetic cleanup failure')
+            # Real partial cleanup of fixture resources: audit closed, the
+            # independent in-memory stream remains open and contains work.
+            raise OSError('Synthetic secondary cleanup failure')
+        self.secondary.close()
         self.closed = True
         return True
 
@@ -688,22 +743,28 @@ class ManagedStdio(OwnerFixture):
                               code='MANAGED_EXECUTION_DISABLED'):
                 raise ValueError('Unverified fixture')
             check_held()
-            stack.callback(check_held)
-            return stack.pop_all(), fd
+            return stack.pop_all(), fd, check_held
 
     def witness(self, proof, mode, prefix=None):
-        lease, _ = self.acquire(proof, prefix or self.first)
+        lease, _, check_held = self.acquire(proof, prefix or self.first)
         adapter = child = transport = None
+        settled = False
 
         def settle():
+            nonlocal settled
             # Neither status, EOF, a signal nor the close report alone suffices.
             if transport is not None and not transport.join_workers(0):
                 return False
             if child is not None and child.returncode is None:
                 return False
-            if adapter is not None and not (adapter.closed and adapter.audit.closed):
+            if adapter is not None and not (adapter.closed and adapter.audit.closed and adapter.secondary.closed):
                 return False
-            lease.close()
+            if not settled:
+                # A failed pin recheck must occur before closing the stack;
+                # ExitStack callbacks could still close the FD on an error.
+                check_held()
+                lease.close()
+                settled = True
             return True
 
         try:
@@ -748,12 +809,15 @@ class ManagedStdio(OwnerFixture):
                 self.assertTrue(transport.join_workers(5))
             if mode in ('late', 'cleanup'):
                 self.assertEqual(adapter.audit.closed, mode == 'cleanup')
+                self.assertFalse(adapter.secondary.closed)
+                self.assertEqual(adapter.secondary.getvalue(), b'observed')
                 self.assertFalse(adapter.closed)
                 self.assertFalse(settle())
                 self.exclusive(blocked=True)
                 # Explicitly resolve only the disposable in-memory resource.
                 adapter.fail_close = False
                 self.assertTrue(adapter.close(timeout=1))
+                self.assertTrue(adapter.audit.closed and adapter.secondary.closed)
             self.assertEqual(report['completed'], 4)
             expected = [] if mode == 'denied' else [identifier]
             self.assertEqual(adapter.calls, expected)
@@ -771,15 +835,7 @@ class ManagedStdio(OwnerFixture):
             self.assertTrue(settle())
             self.exclusive(blocked=False)
         finally:
-            if adapter is not None:
-                adapter.release.set()
-            if child is not None:
-                reap_peer(child)
-            if transport is None or transport.join_workers(5):
-                if adapter is not None and not adapter.closed:
-                    adapter.fail_close = False
-                    adapter.close(timeout=1)
-                settle()
+            cleanup_fixture(adapter, child, transport, settle)
         self.check(proof, True)
 
     def test_correlated_stdio_and_reaped_peer(self):
@@ -853,15 +909,75 @@ class ManagedStdio(OwnerFixture):
             spawn.assert_not_called()
         self.check(proof)
 
+    def test_exceptional_cleanup_reports_and_retains_lease(self):
+        proof = self.peer()
+        for failure in ('peer_cleanup_unconfirmed', 'worker_join_unconfirmed', 'worker_join_error',
+                        'adapter_close_unconfirmed', 'adapter_close_error',
+                        'settlement_unconfirmed', 'settlement_error'):
+            with self.subTest(failure=failure):
+                lease, _, check_held = self.acquire(proof, self.first)
+                # These injected failures own no real child/worker resources.
+                # The lease is real and must remain held until we explicitly
+                # settle this disposable fixture after the negative assertion.
+                adapter = Mock(closed=False)
+                adapter.close.return_value = failure != 'adapter_close_unconfirmed'
+                if failure == 'adapter_close_error':
+                    adapter.close.side_effect = OSError('Synthetic close failure')
+                child = Mock()
+                transport = Mock()
+                transport.join_workers.return_value = failure != 'worker_join_unconfirmed'
+                if failure == 'worker_join_error':
+                    transport.join_workers.side_effect = OSError('Synthetic join failure')
+                settle = Mock(return_value=False)
+                if failure == 'settlement_error':
+                    settle.side_effect = OSError('Synthetic settlement failure')
+                try:
+                    with patch(__name__ + '.reap_peer', side_effect=(
+                            OSError('Synthetic reap failure') if failure == 'peer_cleanup_unconfirmed'
+                            else None)) as reap:
+                        with self.assertRaisesRegex(AssertionError, failure):
+                            cleanup_fixture(adapter, child, transport, settle)
+                    adapter.release.set.assert_called_once()
+                    reap.assert_called_once_with(child)
+                    transport.join_workers.assert_called_once_with(5)
+                    if failure.startswith('worker_join_'):
+                        adapter.close.assert_not_called()
+                    else:
+                        adapter.close.assert_called_once_with(timeout=1)
+                    if failure.startswith('settlement_'):
+                        settle.assert_called_once_with()
+                    else:
+                        settle.assert_not_called()
+                    self.exclusive(blocked=True)
+                finally:
+                    check_held()
+                    lease.close()
+                self.exclusive(blocked=False)
+        # The actual reap helper must still close every known pipe after a
+        # failed wait or individual close. No real peer is spawned here.
+        child = Mock(returncode=None)
+        child.poll.return_value = None
+        child.wait.side_effect = subprocess.TimeoutExpired('fixture', 5)
+        child.stdin.close.side_effect = OSError('Synthetic pipe close failure')
+        with self.assertRaisesRegex(AssertionError, 'peer_reap_error, peer_stream_close_error'):
+            reap_peer(child)
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=5)
+        for stream in (child.stdin, child.stdout, child.stderr):
+            stream.close.assert_called_once_with()
+
     def test_inherited_description_alone_blocks_exclusive(self):
-        lease, fd = self.acquire(self.peer(), self.first)
+        lease, fd, check_held = self.acquire(self.peer(), self.first)
         child = None
+        parent_closed = False
         try:
             child = start_peer(self.parent, 'inherit', fd)
             self.assertTrue(select.select([child.stdout], [], [], 5)[0])
             self.assertEqual(int(os.read(child.stdout.fileno(), 64)), self.lock.stat().st_ino)
             self.exclusive(blocked=True)
+            check_held()
             lease.close()  # close only, never unlock the shared description
+            parent_closed = True
             self.exclusive(blocked=True)
             child.stdin.write(b'x')
             child.stdin.close()
@@ -870,7 +986,9 @@ class ManagedStdio(OwnerFixture):
         finally:
             if child is not None:
                 reap_peer(child)
-            lease.close()
+            if not parent_closed:
+                check_held()
+                lease.close()
 
 
 if __name__ == '__main__':
