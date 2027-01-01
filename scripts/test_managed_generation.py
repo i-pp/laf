@@ -21,7 +21,8 @@
 # Added 2027-01-01: offline managed prefix and real entry refusal regressions.
 # Modified 2027-01-02: bounded test-only stdio and shared lease witnesses.
 # Modified 2027-01-02: disposable unresolved claims and restart decisions.
-"""Owner files are disposable. Only the test peer supplies selector evidence."""
+# Modified 2027-01-02: exercise private product v2 transactions and observation.
+"""Disposable owner files. Only the test peer supplies v1 selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import fcntl
@@ -1433,6 +1434,291 @@ class ManagedClaim(LeaseFixture):
         self.assertEqual(len(self.adapter.finished), 1)
         self.settlement_pin = '0' * 64
         self.restart('unverified')
+
+
+class ManagedOwner(unittest.TestCase):
+    """Only the product writes v2 history. Every owner is disposable."""
+    @classmethod
+    def setUpClass(cls):
+        cls.script = str(ROOT / 'runtime/integration/laf_managed.py')
+        output = subprocess.run([sys.executable, '-B', cls.script, 'owner-source'],
+                                check=True, capture_output=True, timeout=30)
+        cls.source = json.loads(output.stdout)['source_pin']
+
+    def command(self, args, expected='ambiguous', *, child=False):
+        if child:
+            process = subprocess.run([sys.executable, '-B', self.script, *args], capture_output=True,
+                                     stdin=subprocess.DEVNULL, timeout=60)
+            self.assertEqual(process.stderr, b'')
+            code, result = process.returncode, json.loads(process.stdout)
+        else:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = managed.main(args)
+            result = json.loads(output.getvalue())
+        self.assertEqual(code, int(expected == 'ambiguous'), result)
+        self.assertEqual(result['status'], expected)
+        self.assertIs(result['execution_ready'], False)
+        if code:
+            self.assertEqual(set(result), {'status', 'execution_ready'})
+        return result
+
+    def paths(self):
+        self.parent = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.home())))
+        self.owner = self.parent / '.laf-managed-v1'
+        self.first, self.second = (self.owner / (c * 32) for c in 'ab')
+        self.lock = self.owner / 'common.lock'
+        self.control = self.owner / 'control-v2'
+        self.anchor = self.parent / 'external'
+        self.base = ['--first', str(self.first), '--second', str(self.second),
+                     '--anchor', str(self.anchor), '--source-pin', self.source]
+
+    def prepare(self, *, child=False):
+        self.paths()
+        self.zero = self.command(['owner-prepare', *self.base], 'prepared', child=child)
+        self.a = self.request(self.zero, 1)
+
+    def request(self, state, number, inspect=None):
+        first, second = self.zero['candidates']
+        return ['owner-inspect' if inspect else 'owner-select', *self.base,
+                '--first-pin', first['generation_pin'], '--second-pin', second['generation_pin'],
+                '--sequence', str(number), '--operation-id', str(number) * 32,
+                '--generation', (inspect or (self.first, self.second)[number - 1]).name,
+                '--receipt-pin', state['receipt_pin'], '--current-pin', state['current_pin']]
+
+    def select_a(self, *, child=False):
+        self.prepare(child=child)
+        self.one = self.command(self.a, 'selected', child=child)
+        self.b = self.request(self.one, 2)
+        self.read_a = self.request(self.one, 1, self.first)
+
+    def snapshot(self):
+        return {p: managed.file_identity(p.lstat()) for p in self.parent.rglob('*')}
+
+    def refused(self, *commands):
+        before = self.snapshot()
+        for args in commands:
+            self.command(args)
+        self.assertEqual(before, self.snapshot())
+
+    def test_product_reopen_and_retained_receipts(self):
+        self.select_a(child=True)
+        self.assertEqual(self.command(self.read_a, 'selected', child=True), self.one)
+        two = self.command(self.b, 'selected', child=True)
+        self.assertEqual(two['history'][:1], self.one['history'])
+        self.assertEqual(two['candidates'], self.zero['candidates'])
+        before = self.snapshot()
+        for index, state in enumerate((self.zero, self.one, two)):
+            self.assertEqual(state['receipt_pin'], pin(self.anchor / f'{index}.json'))
+            self.assertEqual(state['sequence'], index)
+            if not index:
+                continue
+            target = (self.first, self.second)[index - 1]
+            selector = self.control / f'{index}.selector.json'
+            prepared = self.control / f'{index}.prepared.json'
+            committed = self.control / f'{index}.committed.json'
+            intention = json.loads(prepared.read_bytes())
+            self.assertEqual(intention['phase'], 'PREPARED')
+            self.assertEqual(intention['prior']['receipt_pin'], pin(self.anchor / f'{index-1}.json'))
+            self.assertEqual(selector.read_bytes(), packed(intention['selector']))
+            self.assertEqual(intention['selector']['target'], self.zero['candidates'][index - 1])
+            if index == 2:
+                self.assertEqual(intention['prior'], self.one['history'][0])
+            commit = json.loads(committed.read_bytes())
+            self.assertEqual(commit['phase'], 'COMMITTED')
+            self.assertEqual(commit['prepared_pin'], pin(prepared))
+            self.assertEqual(commit['selector_pin'], pin(selector))
+            self.assertEqual((self.anchor / f'{index}.json').read_bytes(),
+                             packed(dict(commit, commit_pin=pin(committed))))
+            status = 'retired' if index == 1 else 'selected'
+            read = self.command(self.request(two, 2, target), status, child=True)
+            self.assertEqual(read, dict(two, status=status))
+            self.assertFalse(managed.preflight(target, receipt_pin=two['receipt_pin'])['selector_verified'])
+            with ExitStack() as stack:
+                for name in ('subprocess.Popen', 'os.execve', 'os.execvpe', 'socket.socket.bind',
+                             'socket.socket.connect', 'sqlite3.connect'):
+                    stack.enter_context(patch(name, side_effect=AssertionError('Unexpected runtime effect')))
+                Managed.assert_entries_blocked(self, target)
+        self.assertEqual(before, self.snapshot())
+        self.refused(self.read_a, self.a, self.b, self.request(two, 1), self.request(two, 2))
+
+    def test_no_legacy_adoption_or_control_downgrade(self):
+        self.paths()
+        managed.prepare(self.first)
+        self.refused(['owner-prepare', *self.base])
+        self.prepare()
+        with self.assertRaises(ValueError), managed._owner(self.first):
+            self.fail('v1 accepted a v2 inventory')
+        with self.assertRaises(ValueError):
+            managed.prepare(self.owner / ('c' * 32), owner_pin=self.zero['candidates'][0]['owner_pin'])
+        self.refused(['owner-prepare', *self.base])
+        self.paths()
+        self.anchor.mkdir(mode=0o700)
+        self.refused(['owner-prepare', *self.base])
+        self.assertFalse(self.owner.exists())
+
+    def test_explicit_inputs_only(self):
+        self.select_a()
+        for flag in self.b[1::2]:
+            index = self.b.index(flag)
+            with self.subTest(flag=flag):
+                self.refused(self.b[:index] + self.b[index+2:], self.b + self.b[index:index+2])
+        for flag, value in (('--source-pin', '0' * 64), ('--first-pin', '0' * 64),
+                            ('--second-pin', '0' * 64), ('--receipt-pin', self.zero['receipt_pin']),
+                            ('--current-pin', self.zero['current_pin']), ('--sequence', '1'),
+                            ('--sequence', '03'), ('--generation', self.first.name),
+                            ('--operation-id', '1' * 32), ('--operation-id', 'unknown'),
+                            ('--anchor', str(self.parent / 'missing'))):
+            args = self.b.copy()
+            args[args.index(flag)+1] = value
+            self.refused(args)
+        self.refused(self.request(self.one, 1, self.second), self.a)
+
+    def test_unknown_claim_or_foreign_inventory(self):
+        for location in ('owner', 'control', 'anchor', 'generation'):
+            self.select_a()
+            base = self.second / 'receipts' if location == 'generation' else getattr(self, location)
+            create(base / 'claim.json', b'{"phase":"UNKNOWN"}')
+            self.refused(self.b, self.read_a)
+
+    def test_replaced_lock_root_anchor_and_copied_tree(self):
+        import shutil
+        for name in ('lock', 'owner', 'anchor', 'second'):
+            self.select_a()
+            path = getattr(self, name)
+            moved = self.parent / 'moved'
+            path.rename(moved)
+            self.refused(self.b, self.read_a)
+            if path == self.lock:
+                create(path, b'')
+            else:
+                shutil.copytree(moved, path)
+            self.refused(self.b, self.read_a)
+
+    def test_links_permissions_and_ancestry(self):
+        self.paths()
+        self.anchor.symlink_to(self.parent)
+        self.refused(['owner-prepare', *self.base])
+        self.paths()
+        self.parent.chmod(0o777)
+        self.refused(['owner-prepare', *self.base])
+        self.select_a()
+        os.link(self.anchor / '1.json', self.parent / 'link')
+        self.refused(self.b, self.read_a)
+        self.select_a()
+        self.control.chmod(0o755)
+        self.refused(self.b, self.read_a)
+        self.select_a()
+        (self.control / '1.selector.json').unlink()
+        (self.control / '1.selector.json').symlink_to(self.anchor / '1.json')
+        self.refused(self.b, self.read_a)
+
+    def test_noncanonical_oversized_and_changed_history(self):
+        for kind in ('prepared', 'selector', 'committed', 'anchor'):
+            self.select_a()
+            path = self.anchor / '0.json' if kind == 'anchor' else self.control / f'1.{kind}.json'
+            original = path.read_bytes()
+            for bad in (b'{', b'x' * 4097, b' ' + original, b'{"schema":2,' + original[1:],
+                        original.replace(b'"schema":2', b'"schema":true'), original):
+                path.write_bytes(bad)
+                self.refused(self.b, self.read_a)
+
+    def test_source_and_generation_identity(self):
+        self.select_a()
+        read = managed.boot.read_source
+        def changed(path):
+            return read(path) + (b'\n' if path == ROOT / 'launcher.py' else b'')
+        with patch.object(managed.boot, 'read_source', changed):
+            self.refused(self.b, self.read_a)
+        for name in ('first', 'second'):
+            if name == 'second':
+                self.select_a()
+            candidate = getattr(self, name)
+            path = candidate / 'launcher.py'
+            original = path.read_bytes()
+            path.write_bytes(original + b'\n')
+            self.refused(self.b, self.read_a)
+            path.write_bytes(original)
+            self.refused(self.b, self.read_a)
+
+    def test_common_lock_contention_and_sync_order(self):
+        self.select_a()
+        with self.lock.open('rb') as fd:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            self.refused(self.b)
+            self.command(self.read_a, 'selected')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.refused(self.b, self.read_a)
+        sync, observed = os.fsync, []
+        def observe(fd):
+            with self.lock.open('rb') as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            sync(fd)
+            observed.append(os.fstat(fd).st_ino)
+        with patch('os.fsync', observe):
+            self.command(self.b, 'selected')
+        files = [self.control / f'2.{kind}.json' for kind in ('prepared', 'selector', 'committed')]
+        files.append(self.anchor / '2.json')
+        self.assertEqual(observed, [p.stat().st_ino for file in files for p in (file, file.parent)])
+
+    def test_lock_or_anchor_change_after_prepared(self):
+        issue = managed._issue
+        for name in ('lock', 'anchor'):
+            self.select_a()
+            def swap(*args):
+                record = issue(*args)
+                getattr(self, name).rename(self.parent / 'moved')
+                return record
+            with patch.object(managed, '_issue', swap):
+                self.command(self.b)
+            self.assertTrue((self.control / '2.prepared.json').exists())
+            self.assertFalse((self.control / '2.selector.json').exists())
+            self.refused(self.b, self.read_a)
+
+    def test_partial_write_and_sync_errors(self):
+        for fail_at in range(9):
+            self.select_a()
+            sync, count = os.fsync, 0
+            def fail(fd):
+                nonlocal count
+                count += 1
+                if count == fail_at:
+                    raise OSError('sync failure')
+                sync(fd)
+            def partial(fd, raw):
+                os.write(fd, raw[:10])
+                raise OSError('short write')
+            injection = patch('os.fsync', fail) if fail_at else patch.object(managed.boot, '_write_all', partial)
+            with injection:
+                self.command(self.b)
+            self.assertEqual(count, fail_at)
+            self.refused(self.b, self.read_a, self.a)
+
+    def test_process_loss_after_each_durable_boundary(self):
+        # Exit immediately after file or parent sync, including before the
+        # final receipt pin could be returned. No product fault switch.
+        program = """
+import os, runpy, sys
+remaining = int(sys.argv.pop(1))
+sys.argv.pop(0)
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+sync = os.fsync
+def interrupt(fd):
+    global remaining
+    sync(fd)
+    remaining -= 1
+    if not remaining:
+        os._exit(71)
+os.fsync = interrupt
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        for boundary in range(1, 9):
+            self.select_a()
+            child = subprocess.run([sys.executable, '-I', '-B', '-c', program, str(boundary),
+                                    self.script, *self.b], capture_output=True, timeout=60)
+            self.assertEqual((child.returncode, child.stdout, child.stderr), (71, b'', b''))
+            self.refused(self.b, self.read_a, self.a)
+            self.command(self.read_a, child=True)
 
 
 if __name__ == '__main__':
