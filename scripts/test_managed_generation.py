@@ -20,6 +20,7 @@
 
 # Added 2027-01-01: offline managed prefix and real entry refusal regressions.
 # Modified 2027-01-02: bounded test-only stdio and shared lease witnesses.
+# Modified 2027-01-02: disposable unresolved claims and restart decisions.
 """Owner files are disposable. Only the test peer supplies selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -31,6 +32,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import stat
 import subprocess
 from subprocess import Popen as _PeerProcess
 import sys
@@ -531,6 +533,13 @@ _PEER = r"""
 import hashlib, json, os, signal, sys
 signal.alarm(20)
 mode = sys.argv[1]
+if mode == 'claim':
+    lock, phase, operation = sys.argv[2:]
+    os.write(2, str(os.fstat(int(lock)).st_ino).encode() + b'\n')
+    if os.read(0, 1) != b'g':
+        sys.exit(5)
+    if phase == 'before':
+        os._exit(71)
 if mode == 'inherit':
     fd = int(sys.argv[2])
     os.write(1, str(os.fstat(fd).st_ino).encode() + b'\n')
@@ -561,6 +570,22 @@ digest = hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(',', ':'))
 listing['result'] = [len(tools), digest]
 name = 'unavailable' if mode == 'denied' else 'laf_router_status'
 call = frame('tools/call', 'call', name=name, arguments={})
+if mode == 'claim':
+    request = json.loads(call)
+    request['id'] = operation
+    os.write(1, json.dumps(request).encode() + b'\n')
+    if phase != 'late':
+        os.close(1)
+        terminal = receive()
+        if phase == 'after':
+            os._exit(72)
+        if phase == 'foreign':
+            terminal['id'] = 'other'
+        if phase != 'missing':
+            os.write(2, json.dumps(terminal, sort_keys=True, separators=(',', ':')).encode() + b'\n')
+        if phase == 'terminal':
+            os._exit(73)
+    sys.exit(6 if sys.stdin.buffer.read(1) else 0)
 if mode == 'lost':
     os.close(0)
 # A single small atomic write keeps both copies in the same admission batch.
@@ -576,13 +601,18 @@ os.write(2, json.dumps([hello, listing, replies]).encode())
 """
 
 
-def start_peer(parent, mode, lock=None):
-    if mode not in ('success', 'denied', 'duplicate', 'lost', 'late', 'cleanup', 'inherit'):
+def start_peer(parent, mode, lock=None, *, phase=None, operation=None):
+    if mode not in ('success', 'denied', 'duplicate', 'lost', 'late', 'cleanup', 'inherit', 'claim'):
         raise ValueError('Unknown fixture')
-    inherited = (lock,) if mode == 'inherit' else ()
+    inherited = (lock,) if mode in ('inherit', 'claim') else ()
+    args = [sys.executable, '-I', '-S', '-B', '-c', _PEER, mode, *map(str, inherited)]
+    if mode == 'claim':
+        if phase not in ('before', 'after', 'terminal', 'success', 'missing', 'foreign', 'late'):
+            raise ValueError('Unknown claim phase')
+        args.extend([phase, operation])
     # Only this fixed peer uses the original constructor. The ordinary Popen
     # guard stays installed throughout preparation, validation and dispatch.
-    return _PeerProcess([sys.executable, '-I', '-S', '-B', '-c', _PEER, mode, *map(str, inherited)],
+    return _PeerProcess(args,
                         cwd=parent, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE, pass_fds=inherited, close_fds=True)
 
@@ -715,7 +745,7 @@ class MemoryAdapter:
         return True
 
 
-class ManagedStdio(OwnerFixture):
+class LeaseFixture(OwnerFixture):
     def exclusive(self, *, blocked):
         # A fresh open, never a dup or conversion of the shared description.
         with self.lock.open('rb') as other:
@@ -745,6 +775,8 @@ class ManagedStdio(OwnerFixture):
             check_held()
             return stack.pop_all(), fd, check_held
 
+
+class ManagedStdio(LeaseFixture):
     def witness(self, proof, mode, prefix=None):
         lease, _, check_held = self.acquire(proof, prefix or self.first)
         adapter = child = transport = None
@@ -989,6 +1021,418 @@ class ManagedStdio(OwnerFixture):
             if not parent_closed:
                 check_held()
                 lease.close()
+
+
+# One disposable generation and operation only. Neither file belongs to the
+# production inventory. Pins are retained independently by the test observer.
+CLAIM = 'fixture-claim-v1.json'
+SETTLEMENT = 'fixture-settlement-v1.json'
+LIMIT = 1024
+
+
+def append_record(directory, name, raw):
+    if name not in (CLAIM, SETTLEMENT) or len(raw) > LIMIT:
+        raise ValueError('Invalid fixture record')
+    # Existing O_EXCL, O_NOFOLLOW, 0600 writer flushes and fsyncs the file.
+    # No rollback on failure. Even partial bytes must block another attempt.
+    tree = managed.boot.NewTree(directory)
+    managed.boot.write_file(tree, name, raw)
+    os.fsync(directory)
+    current, identity = managed._file(directory, name, LIMIT)
+    tree.verify()
+    if current != raw:
+        raise ValueError('Record changed')
+    return identity
+
+
+class ClaimEvidence:
+    """Read-only checks for the fixture layout, never an execution grant."""
+    def __init__(self, prefix, evidence, selector_pin, receipt_pin):
+        self.prefix = prefix
+        self.evidence = evidence
+        self.selection = selector_pin, receipt_pin
+        # Preparation schema 1 includes the generation and its full pin.
+        # owner_pin already binds the directory identity and exact lock pin.
+        self.record = dict(evidence, selector_pin=selector_pin, receipt_pin=receipt_pin,
+                           operation_id='fixture-status-1', phase='UNRESOLVED')
+
+    def operation(self, claim_pin):
+        # Bind the actual request and response to this exact file incarnation.
+        return self.record['operation_id'] + '-' + claim_pin
+
+    def terminal(self, claim_pin):
+        return dict(jsonrpc='2.0', id=self.operation(claim_pin),
+                    result=dict(content=[dict(type='text', text='synthetic')]))
+
+    def settlement(self, claim_pin):
+        return packed(dict(schema=1, phase='SETTLED', claim_pin=claim_pin,
+                           terminal=self.terminal(claim_pin)))
+
+    def owner(self, directory, lock):
+        # Narrower than production except for the two test files. In particular
+        # never hide a file from preflight or temporarily rename it away.
+        path = self.prefix.parent
+        managed.boot.same_directory(path, directory)
+        info = os.fstat(directory)
+        _, lock_pin = managed._file(directory, managed.LOCK, 0)
+        held = managed.file_identity(os.fstat(lock))
+        current = os.stat(managed.LOCK, dir_fd=directory, follow_symlinks=False)
+        owner = managed._digest([str(path), info.st_dev, info.st_ino, info.st_uid, lock_pin])
+        if (held != managed.file_identity(current) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700 or owner != self.evidence['owner_pin']):
+            raise ValueError('Fixture owner or lock changed')
+        required = {managed.LOCK, 'selector.json', 'receipt.json', self.prefix.name}
+        names = set()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name not in required | {CLAIM, SETTLEMENT}:
+                    raise ValueError('Unexpected fixture state')
+                names.add(entry.name)
+        if (not required <= names
+                or managed._selection(directory, self.evidence, self.selection[1]) != self.selection):
+            raise ValueError('Fixture selection changed')
+        return names
+
+    def read(self, directory, lock, claim_pin, settlement_pin=None):
+        names = self.owner(directory, lock)
+        if CLAIM not in names:
+            if SETTLEMENT in names or settlement_pin is not None:
+                raise ValueError('Orphan settlement')
+            return 'absent'
+        # Exact bounded bytes reject truncation, aliases, duplicate fields,
+        # different operations, versions and noncanonical JSON without parsing.
+        claim = managed._file(directory, CLAIM, LIMIT)
+        if claim != (packed(self.record), claim_pin):
+            raise ValueError('Unverified claim')
+        state = 'unresolved'
+        if SETTLEMENT in names or settlement_pin is not None:
+            if managed._file(directory, SETTLEMENT, LIMIT) != (self.settlement(claim_pin), settlement_pin):
+                raise ValueError('Unverified settlement')
+            state = 'settled'
+        source = managed._source(self.prefix, self.evidence['owner_pin'])
+        if (managed._generation(directory, self.prefix, source) != self.evidence
+                or managed._file(directory, CLAIM, LIMIT) != claim
+                or (state == 'settled' and managed._file(directory, SETTLEMENT, LIMIT)
+                    != (self.settlement(claim_pin), settlement_pin))
+                or self.owner(directory, lock) != names):
+            raise ValueError('Fixture evidence changed')
+        return state
+
+    def restart(self, claim_pin, settlement_pin=None):
+        try:
+            with ExitStack() as stack:
+                directory = managed.boot.protected_directory(self.prefix.parent)
+                stack.callback(os.close, directory)
+                lock = managed.existing_lock(stack, directory, managed.LOCK, shared=False)
+                state = self.read(directory, lock, claim_pin, settlement_pin)
+        except BlockingIOError:
+            state = 'busy'
+        except (OSError, ValueError, RuntimeError, SyntaxError):
+            state = 'unverified'
+        return dict(state=state, new=False, replay=False)
+
+
+class ManagedClaim(LeaseFixture):
+    def setUp(self):
+        super().setUp()
+        self.proof = self.peer()
+        self.expected = ClaimEvidence(self.first, self.evidence, pin(self.selector), self.proof)
+        self.claim = self.owner / CLAIM
+        self.history = self.owner / SETTLEMENT
+        self.claim_pin = self.settlement_pin = None
+        self.fresh = True
+
+    def begin(self):
+        # Only the fixture that just supplied the selector gets one attempt.
+        # Restart has no creation path, even when a file has disappeared.
+        if not self.fresh:
+            raise ValueError('Fixture already attempted')
+        self.fresh = False
+        self.lease, self.fd, check = self.acquire(self.proof, self.first)
+        self.enterContext(self.lease)
+        self.directory = managed.boot.protected_directory(self.owner)
+        self.addCleanup(os.close, self.directory)
+        check()
+        self.claim_pin = append_record(self.directory, CLAIM, packed(self.expected.record))
+        self.check(self.proof)  # real preflight now refuses the extra file under SH
+        self.assertEqual(self.expected.read(self.directory, self.fd, self.claim_pin), 'unresolved')
+
+    def restart(self, state):
+        def snapshot():
+            return {p.name: managed.file_identity(p.lstat()) for p in self.owner.iterdir()}
+        before = snapshot()
+        with patch(__name__ + '.start_peer') as spawn, patch(__name__ + '.MemoryAdapter') as adapter:
+            reader = ClaimEvidence(self.first, self.evidence, *self.expected.selection)
+            decision = reader.restart(self.claim_pin, self.settlement_pin)
+            self.assertEqual(decision, dict(state=state, new=False, replay=False))
+            spawn.assert_not_called()
+            adapter.assert_not_called()
+        self.assertEqual(snapshot(), before)
+
+    def settle(self):
+        if (not self.transport.join_workers(0) or self.child.returncode != 0
+                or not all(stream.closed for stream in (self.child.stdin, self.child.stdout, self.child.stderr))
+                or not (self.adapter.closed and self.adapter.audit.closed and self.adapter.secondary.closed)
+                or self.adapter.calls != self.adapter.finished
+                or self.adapter.finished != [self.expected.operation(self.claim_pin)]
+                or self.terminal != packed(self.expected.terminal(self.claim_pin)) + b'\n'):
+            return False
+        if self.expected.read(self.directory, self.fd, self.claim_pin) != 'unresolved':
+            return False
+        self.exclusive(blocked=True)
+        proof = append_record(self.directory, SETTLEMENT, self.expected.settlement(self.claim_pin))
+        self.assertEqual(self.expected.read(self.directory, self.fd, self.claim_pin, proof), 'settled')
+        self.settlement_pin = proof
+        return True
+
+    def finish_worker(self):
+        self.adapter.release.set()
+        self.assertTrue(self.transport.join_workers(5))
+        self.adapter.fail_close = False
+        self.assertTrue(self.adapter.close(timeout=1))
+
+    def run_peer(self, phase, *, partial=False):
+        self.begin()
+        self.adapter = MemoryAdapter('cleanup' if partial else phase)
+        operation = self.expected.operation(self.claim_pin)
+        child = self.child = start_peer(self.parent, 'claim', self.fd, phase=phase, operation=operation)
+        self.addCleanup(reap_peer, child)
+        self.assertTrue(select.select([child.stderr], [], [], 5)[0])
+        self.assertEqual(os.read(child.stderr.fileno(), 64), str(self.lock.stat().st_ino).encode() + b'\n')
+        crash = phase in ('before', 'after', 'terminal')
+        if crash:
+            # Only the small pipe client owns the shared description now.
+            # The observing adapter stays alive to count actual effects.
+            self.lease.close()
+        self.exclusive(blocked=True)
+        self.restart('busy')
+        self.transport = StdioTransport(self.adapter, child.stdout.fileno(), child.stdin.fileno(),
+                                        stop_event=self.adapter.stop, drain_timeout=.1 if phase == 'late' else 5)
+        self.addCleanup(self.finish_worker)
+        self.assertEqual(os.write(child.stdin.fileno(), b'g'), 1)
+        self.assertEqual(self.transport.run(), int(partial or phase == 'late'))
+        self.terminal = b''
+        if phase not in ('before', 'after', 'missing', 'late'):
+            self.assertTrue(select.select([child.stderr], [], [], 5)[0])
+            self.terminal = os.read(child.stderr.fileno(), LIMIT + 1)
+            if phase != 'foreign':
+                self.assertEqual(self.terminal, packed(self.expected.terminal(self.claim_pin)) + b'\n')
+        if not crash:
+            self.assertIsNone(child.poll())
+            self.assertFalse(self.settle())
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=5), {'before': 71, 'after': 72, 'terminal': 73}.get(phase, 0))
+        self.assertEqual(child.stderr.read(1), b'')
+        child.stderr.close()
+        child.stdout.close()
+        self.exclusive(blocked=not crash)
+        self.assertEqual(self.adapter.calls, [] if phase == 'before' else [operation])
+        if phase == 'late':
+            self.assertFalse(self.transport.join_workers(0))
+            self.assertEqual(self.adapter.finished, [])
+        else:
+            self.assertTrue(self.transport.join_workers(5))
+            self.assertEqual(self.adapter.finished, self.adapter.calls)
+        self.assertFalse(self.history.exists())
+
+    def crash(self, phase):
+        self.run_peer(phase)
+        self.assertFalse(self.settle())
+        self.assertFalse(self.history.exists())
+        self.check(self.proof)
+        self.restart('unresolved')
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(managed.main(['preflight', '--prefix', str(self.first),
+                                           '--receipt-pin', self.proof]), 1)
+        self.assertEqual(json.loads(output.getvalue()), dict(status='blocked', execution_ready=False,
+                         selector_verified=False, code='MANAGED_EVIDENCE_UNVERIFIED'))
+        self.assertEqual(pin(self.claim), self.claim_pin)
+        with self.assertRaises(ValueError):
+            self.acquire(self.proof, self.first)
+        self.assertEqual(len(self.adapter.finished), int(phase != 'before'))
+
+    def test_exit_before_effect(self):
+        self.crash('before')
+
+    def test_exit_after_effect(self):
+        self.crash('after')
+
+    def test_exit_after_terminal_before_settlement(self):
+        self.crash('terminal')
+
+    def test_absent_partial_malformed_and_foreign_never_repaired(self):
+        self.check(self.proof, True)
+        self.restart('absent')
+        exact = packed(self.expected.record)
+        for raw in (b'', exact[:-1], exact + b'\n', b'{' + b'"schema":1,' + exact[1:],
+                    b'x' * (LIMIT + 1), packed(dict(self.expected.record, schema=True)),
+                    *(packed(dict(self.expected.record, **{key: 'other'})) for key in self.expected.record)):
+            with self.subTest(raw=raw[:80]):
+                create(self.claim, raw)
+                self.claim_pin = pin(self.claim)  # even with a matching file pin
+                self.restart('unverified')
+                self.check(self.proof)
+                self.assertEqual(self.claim.read_bytes(), raw)
+                self.claim.unlink()  # discard this damaged sample only
+        self.claim.symlink_to(self.selector)
+        self.restart('unverified')
+        self.claim.unlink()
+        create(self.history, b'{}')
+        self.restart('unverified')
+        self.check(self.proof)
+
+    def test_claim_exclusive_and_read_only_after_loss(self):
+        self.begin()
+        with self.assertRaises(FileExistsError):
+            append_record(self.directory, CLAIM, packed(self.expected.record))
+        self.lease.close()
+        self.restart('unresolved')
+        # A byte-perfect looking terminal for another operation, even with
+        # its own matching file pin, must not settle the original claim.
+        create(self.history, self.expected.settlement('0' * 64))
+        self.settlement_pin = pin(self.history)
+        self.restart('unverified')
+        self.history.unlink()  # discard only the injected foreign record
+        self.settlement_pin = None
+        duplicate = self.parent / 'duplicate'
+        create(duplicate, self.claim.read_bytes())
+        duplicate.replace(self.claim)
+        self.restart('unverified')
+        self.claim.unlink()
+        self.restart('absent')
+        self.check(self.proof, True)  # even verified selection still denies execution
+        with self.assertRaisesRegex(ValueError, 'already attempted'):
+            self.begin()
+        self.assertFalse(self.claim.exists())
+
+    def test_changed_generation_and_external_receipt(self):
+        self.begin()
+        self.lease.close()
+        self.expected = ClaimEvidence(self.first, self.evidence, pin(self.selector), '0' * 64)
+        self.restart('unverified')
+        self.expected = ClaimEvidence(self.first, self.evidence, '0' * 64, self.proof)
+        self.restart('unverified')
+        self.expected = ClaimEvidence(self.first, self.evidence, pin(self.selector), self.proof)
+        file = self.first / 'plugin.json'
+        duplicate = self.parent / 'duplicate'
+        create(duplicate, file.read_bytes())
+        duplicate.replace(file)
+        self.restart('unverified')
+
+    def test_exclusive_contention_and_missing_lock(self):
+        with self.lock.open('rb') as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.restart('busy')
+            with self.assertRaises(BlockingIOError):
+                self.acquire(self.proof, self.first)
+            self.assertFalse(self.claim.exists())
+        self.begin()
+        self.lease.close()
+        self.lock.unlink()
+        self.restart('unverified')
+        self.check(self.proof)
+
+    def test_lock_replacement_blocks_settlement(self):
+        self.run_peer('success')
+        self.lock.rename(self.parent / 'old-lock')
+        create(self.lock, b'')
+        with self.assertRaises(ValueError):
+            self.settle()
+        self.assertFalse(self.history.exists())
+        self.lease.close()
+        self.restart('unverified')
+        self.check(self.proof)
+
+    def test_no_terminal_despite_clean_exit(self):
+        self.run_peer('missing')
+        self.assertEqual(self.terminal, b'')
+        self.assertFalse(self.settle())
+        self.lease.close()
+        self.restart('unresolved')
+
+    def test_foreign_terminal_despite_clean_exit(self):
+        self.run_peer('foreign')
+        self.assertEqual(json.loads(self.terminal)['id'], 'other')
+        self.assertFalse(self.settle())
+        self.lease.close()
+        self.restart('unresolved')
+
+    def test_drain_timeout_cannot_settle(self):
+        self.run_peer('late')
+        self.assertTrue(self.adapter.entered.is_set())
+        self.assertFalse(self.settle())
+        self.finish_worker()
+        self.assertFalse(self.settle())
+        self.lease.close()
+        self.restart('unresolved')
+
+    def test_partial_close_cannot_settle(self):
+        self.run_peer('success', partial=True)
+        self.assertTrue(self.adapter.audit.closed)
+        self.assertFalse(self.adapter.secondary.closed)
+        self.assertEqual(self.adapter.secondary.getvalue(), b'observed')
+        self.assertFalse(self.settle())
+        self.assertFalse(self.history.exists())
+        self.exclusive(blocked=True)
+        self.finish_worker()
+        self.assertTrue(self.settle())
+        self.lease.close()
+        self.restart('settled')
+
+    def test_sync_failure_blocks_dispatch_and_replay(self):
+        sync = os.fsync
+
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError('Injected directory fsync failure')
+            sync(fd)
+
+        with patch('os.fsync', fail_directory), patch(__name__ + '.start_peer') as spawn:
+            with self.assertRaisesRegex(OSError, 'Injected'):
+                self.run_peer('success')
+            spawn.assert_not_called()
+        self.assertIsNone(self.claim_pin)
+        self.assertTrue(self.claim.exists())
+        self.lease.close()
+        self.restart('unverified')
+        self.check(self.proof)
+
+    def test_failed_settlement_sync_does_not_prove_completion(self):
+        self.run_peer('success')
+        with patch('os.fsync', side_effect=OSError('Injected file fsync failure')):
+            with self.assertRaisesRegex(OSError, 'Injected'):
+                self.settle()
+        self.assertIsNone(self.settlement_pin)
+        self.assertTrue(self.history.exists())
+        self.lease.close()
+        self.restart('unverified')
+        self.check(self.proof)
+
+    def test_exact_durable_settlement_retains_history(self):
+        sync = os.fsync
+        synced = []
+
+        def observe(fd):
+            sync(fd)
+            synced.append(os.fstat(fd).st_ino)
+
+        with patch('os.fsync', observe):
+            self.run_peer('success')
+            self.assertEqual(synced, [self.claim.stat().st_ino, self.owner.stat().st_ino])
+            self.assertTrue(self.settle())
+        self.assertEqual(synced[2:], [self.history.stat().st_ino, self.owner.stat().st_ino])
+        self.assertEqual(self.history.read_bytes(), self.expected.settlement(self.claim_pin))
+        self.assertEqual(pin(self.claim), self.claim_pin)
+        self.assertEqual(pin(self.history), self.settlement_pin)
+        self.exclusive(blocked=True)
+        self.lease.close()
+        self.check(self.proof)
+        self.restart('settled')
+        self.restart('settled')
+        self.assertEqual(len(self.adapter.finished), 1)
+        self.settlement_pin = '0' * 64
+        self.restart('unverified')
 
 
 if __name__ == '__main__':

@@ -27,6 +27,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-12-24: describe the retained pipeline pool generation requirement. -->
 <!-- Modified 2026-12-25: lead with explicit GPU+CPU staging and offline diagnostics. -->
 <!-- Modified 2027-01-02: delimit the offline shared-lease stdio witness. -->
+<!-- Modified 2027-01-02: delimit the offline unresolved-claim witness. -->
 
 # Prepare a new private LAF runtime
 
@@ -731,6 +732,23 @@ The final pin recheck precedes FD close; settlement errors are reported,
 not treated as success. A lost reply gives no permission to replay.
 These observations cover only the known fixture resources while the test
 process lives. File locks alone cannot preserve uncertainty across a crash.
+
+A separate test-only fixture appends an unresolved claim before the fixed
+pipe peer is allowed to issue its synthetic request. File and directory sync
+precede dispatch. The observer retains independent record pins; the peer
+exits before dispatch, after receiving the response without forwarding it
+to the observing parent, or after forwarding that response before settlement.
+The latter two both have a completed synthetic effect; this does not witness
+loss before the peer itself receives the terminal response.
+After the last shared FD closes, an independent exclusive observation can
+classify the retained claim, but cannot issue or replay a request. Missing,
+partial, mismatched and unverified records also refuse any new work. Exact
+terminal evidence, joined workers, a reaped peer and two closed adapter
+resources precede a separate append-only settlement. The original claim
+remains. Both extra files are intentionally refused by actual preflight.
+These observations model peer loss in a disposable process with an observing
+parent; they do not prove whole-host crash recovery, persistent pin custody,
+production reconciliation or permission to switch generations.
 
 Managed execution remains disabled. Production handoff would require a
 durable claim for unresolved work, a reconciliation protocol, and a versioned
