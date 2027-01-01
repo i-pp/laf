@@ -28,6 +28,8 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-12-25: lead with explicit GPU+CPU staging and offline diagnostics. -->
 <!-- Modified 2027-01-02: delimit the offline shared-lease stdio witness. -->
 <!-- Modified 2027-01-02: delimit the offline unresolved-claim witness. -->
+<!-- Modified 2027-01-02: document private v2 owner selection and receipt custody. -->
+<!-- Modified 2027-01-02: specify tested owner process interruption points. -->
 
 # Prepare a new private LAF runtime
 
@@ -686,7 +688,7 @@ frontend, daemon, provider or model.
   `status=blocked` and `execution_ready=false`. Only an exact match reports
   `selector_verified=true` and `MANAGED_EXECUTION_DISABLED`. Missing evidence,
   contention, PREPARED, a retired generation, drift or ambiguity cannot
-  authorize execution. No selector or receipt is issued by the product.
+  authorize execution. These v1 commands never issue a selector or receipt.
 
 The offline test peer supplies two private, single-link 0600 files beside
 `common.lock`. `selector.json` is exactly the preparation evidence object
@@ -754,5 +756,71 @@ Managed execution remains disabled. Production handoff would require a
 durable claim for unresolved work, a reconciliation protocol, and a versioned
 contract separating mutable state from the exact fresh generation pin.
 Ownership across daemon children, standalone exec and provider cleanup remains
-unverified. No switching, rollback, legacy adoption or history transfer is
-supported.
+unverified. Runtime switching, rollback, legacy adoption and history transfer
+remain unsupported.
+
+### Private owner selection v2 (execution disabled)
+
+Use the same trusted, unmanaged source package and Python 3.12+ with
+`-B` throughout. The commands below are arguments to
+`python3 -B runtime/integration/laf_managed.py`. They select metadata for
+exactly two new, pristine, denied generations in order. They never configure,
+start or switch a runtime. All results include `execution_ready=false`.
+
+1. Run `owner-source`. Review and retain its `source_pin` (S) for the private
+   and integration payload, launcher and notices. Keep the package unchanged.
+2. Run `owner-prepare --first P --second Q --anchor D --source-pin S`.
+   P and Q end in the same **new** `.laf-managed-v1` directory followed by
+   distinct 32-character lowercase hex names A and B. D is an explicit
+   **new directory outside the reserved tree** for independent receipts.
+   Use absolute paths outside the package and plugin cache, with existing
+   owner-controlled parents and protected, symlink-free ancestry. Review
+   and retain both `candidates` in order, including their `generation_pin`
+   values H1 and H2, and the sequence-zero `receipt_pin` and `current_pin`.
+3. For each selection or inspection, repeat the four preparation options
+   and supply `--first-pin H1 --second-pin H2 --receipt-pin R --current-pin C`.
+   R and C must come from the last acknowledged preparation or selection.
+   Keep them separately under owner control. Use distinct 32-character
+   lowercase hex operation IDs X and Y.
+   * `owner-select --sequence 1 --generation A --operation-id X` uses the
+     sequence-zero pins. Retain the returned sequence-one pins.
+   * `owner-select --sequence 2 --generation B --operation-id Y` requires
+     the sequence-one pins. Retain the returned sequence-two pins.
+   * `owner-inspect --sequence 2 --operation-id Y --generation B` uses the
+     sequence-two pins and reports `selected`. With the same inputs and
+     `--generation A` it reports `retired`. Both return the verified ordered
+     history. Immediately after step one, inspect A with sequence 1, X and
+     the sequence-one pins. Inspection never issues or advances evidence.
+
+The reserved root contains A, B, `common.lock` and `control-v2`. This last
+directory makes v1 refuse the inventory. D/0.json binds the schema, exact
+root, control directory, lock, anchor, source and both fresh tree seals.
+Each selection holds the same existing nonblocking exclusive lock through
+final verification. Inspection holds a shared lock. Under `control-v2` the
+writer exclusively creates N.prepared.json with the prior selection and
+intended selector, then N.selector.json, then N.committed.json. It finally
+appends D/N.json with the exact commit and its file pin. Each file and its
+parent are synced before advancing. Records are canonical compact JSON of
+at most 4096 bytes. Both selectors and their proofs remain intact. The
+caller fixes the sequence. No directory scan chooses a current selector.
+
+R pins the external receipt file using the file identity and bytes described
+above. C additionally binds R and the current identities of both journal
+directories. Selection and inspection recheck both entire trees, all records
+and exact inventories. A missing or stale input, contention, changed identity,
+unknown claim, partial write or mismatch returns `ambiguous` and exit 1.
+A successful metadata command exits 0. If acknowledgement or pin custody is
+lost, stop. Never derive replacement pins from visible files, replay the
+operation, delete partial evidence or repair a lock. There is no recovery or
+rollback command. This assumes a trusted owner UID and filesystem sync and
+locking semantics. It provides no protection against a malicious owner and
+no proof of runtime quiescence, data migration or service readiness.
+
+Offline tests stop a child immediately after real `fsync` calls. During
+preparation they stop after syncing the owner root for A, before B exists,
+or after syncing D for `0.json`. During the first selection they stop after
+syncing `control-v2` for `1.prepared.json` or D for `1.json`. In each case
+the child returns no pins. Fresh processes refuse inspection and retries
+with missing or previously acknowledged pins, and existing candidates
+remain blocked. The second selection covers both file and parent syncs
+for all four records. These tests cover process loss, not power failure.
