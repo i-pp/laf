@@ -287,6 +287,8 @@ def validate_arguments(name, args):
 class Pipeline:
     def __init__(self, runtime, policy, client, *, instructions, policy_sha256, clock=time.time, admission=None,
                  notification_outbox=None, resource_gate=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime)
         self.root = Path(runtime).absolute()
         if any(p.is_symlink() for p in [self.root, *self.root.parents]): raise PipelineError('UNSAFE_RUNTIME')
         info = self.root.stat()
@@ -1304,6 +1306,8 @@ class Pipeline:
 
 def build_pipeline(runtime, project, *, transport_factory=None):
     """Explicit operator activation only. No caller-supplied command or provider."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(runtime, project)
     from common_policy import load_project_policy, developer_instructions
     from codex_app_protocol import ProtocolClient, StdioTransport
     from backend_state import load_state

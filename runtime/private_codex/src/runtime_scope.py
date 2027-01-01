@@ -1,6 +1,7 @@
 """Validate an operator-fixed project root and its private runtime directory."""
 from pathlib import Path
 import os
+import json
 import stat
 
 
@@ -41,3 +42,61 @@ def runtime_path(root, *, project_root=None):
                 or stat.S_IMODE(info.st_mode) != 0o700):
             raise ValueError('Runtime and logs must be private operator-owned directories')
     return resolved
+
+
+# Modified 2027-01-01: reserved, non-executable prepared generation layout.
+MANAGED_ROOT = '.laf-managed-v1'
+MANAGED_DENIAL = Path('runtime/private_codex/.runtime/main/managed-generation-denied.json')
+
+
+def _managed_signal(path):
+    # This is a refusal-only signal; no path or file authorizes execution.
+    # An explicit private profile remains a refusal signal without its siblings.
+    for root in (path, *path.parents):
+        try:
+            (root / MANAGED_DENIAL).lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        else:
+            return True
+        try:
+            fd = os.open(root / 'plugin.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.getuid())
+                    or not 0 < info.st_size <= 32768):
+                continue
+            raw = os.read(fd, 32769)
+            if len(raw) != info.st_size:
+                continue
+            # Keep all top-level pairs: duplicate or contradictory fields
+            # cannot erase an explicit refusal signal. Arrays remain lists.
+            pairs = json.loads(raw, object_pairs_hook=tuple)
+            if isinstance(pairs, tuple) and any(
+                    (key == 'schema' and value == 3) or
+                    (key == 'profile' and value == 'managed-generation')
+                    for key, value in pairs):
+                return True
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            # Actual launcher configuration validation remains separate. With
+            # no surviving managed signal, do not misclassify legacy metadata.
+            continue
+        finally:
+            os.close(fd)
+    return False
+
+
+def require_unmanaged(*paths):
+    """The explicit managed profile, denial marker, or reserved root refuses."""
+    for value in (PROJECT, *paths):
+        if value is None:
+            continue
+        path = Path(value).expanduser().absolute()
+        resolved = path.resolve()
+        if (MANAGED_ROOT in path.parts or MANAGED_ROOT in resolved.parts
+                or _managed_signal(path) or (path != resolved and _managed_signal(resolved))):
+            raise ValueError('Managed generation execution is blocked')

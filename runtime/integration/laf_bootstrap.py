@@ -326,9 +326,28 @@ def _router_setup(prefix, descriptor, sha256):
  return host,cfg,plan
 
 
+def policy_selection():
+ return {'schema_version':2,'source':'bundled_snapshot','bundle_root':'policy-snapshot',
+            'expected_version':'git:'+POLICY_COMMIT,'expected_sha256':POLICY_SHA256}
+
 def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None,
                    single_ordinary_slot=False,first_roundtrip=None):
+ return _prepare_prefix(prefix,sdk_python=sdk_python,dry_run=dry_run,router_setup=router_setup,
+                        router_setup_sha256=router_setup_sha256,single_ordinary_slot=single_ordinary_slot,
+                        first_roundtrip=first_roundtrip)
+
+def _unmanaged(*paths):
+ from_path=str(RUNTIME/'private_codex/src')
+ if from_path not in sys.path:sys.path.insert(0,from_path)
+ from runtime_scope import require_unmanaged
+ require_unmanaged(*paths)
+
+def _prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,router_setup_sha256=None,
+                    single_ordinary_slot=False,first_roundtrip=None,managed=None):
  if sys.version_info<(3,12):raise BootstrapError('LAF requires Python 3.12 or later.')
+ if managed is None:_unmanaged(prefix)
+ elif any(option is not None for option in (sdk_python,router_setup,router_setup_sha256,first_roundtrip)) or single_ordinary_slot or dry_run:
+  raise BootstrapError('Managed preparation accepts only a fresh unconfigured prefix')
  prefix=safe_path(prefix,new=True);sdk=sdk_reference(sdk_python)
  if first_roundtrip is not None and (sdk is None or router_setup is not None):
   raise BootstrapError('First-roundtrip preparation requires an existing SDK and excludes Router setup')
@@ -337,10 +356,12 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  planned=_router_setup(prefix,router_setup,router_setup_sha256) if router_setup is not None else None
  sys.path.insert(0,str(RUNTIME/'private_codex/src'))
  from bundled_policy import load_snapshot
- selection={'schema_version':2,'source':'bundled_snapshot','bundle_root':'policy-snapshot',
-            'expected_version':'git:'+POLICY_COMMIT,'expected_sha256':POLICY_SHA256}
+ selection=policy_selection()
  load_snapshot(RUNTIME/'private_codex',selection)
- payload=source_snapshot();launcher=read_source(PACKAGE/'launcher.py')
+ if managed is None:
+  payload=source_snapshot();launcher=read_source(PACKAGE/'launcher.py')
+ else:
+  owner_fd,(payload,launcher,marker)=managed
  initial_state={'schema':1,'unconfigured':list(BACKENDS)}
  single_summary=None
  if type(single_ordinary_slot) is not bool:raise BootstrapError('Single ordinary slot selection must be explicit')
@@ -358,6 +379,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  config={'schema':2,'profile':'integrated-32','sdk_python':sdk,'runtime':str(runtime),'runtime_project_root':str(project),
          'runtime_source_root':str(prefix/'runtime'),'router_socket':None,'receipt_directory':str(prefix/'receipts'),
          'models':[],'capabilities':list(CAPABILITIES)}
+ if managed is not None:config=marker
  first_bindings=None
  if first_roundtrip is not None:
   first_bindings=_first_roundtrip_bindings(prefix,**first_roundtrip)
@@ -377,7 +399,8 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  if dry_run:return result
  old_umask=os.umask(0o077);identity=None;parent_fd=None;owned_fd=None;tree=None
  try:
-  parent_fd=protected_directory(prefix.parent)
+  parent_fd=protected_directory(prefix.parent) if managed is None else os.dup(owner_fd)
+  if managed is not None:same_directory(prefix.parent,parent_fd)
   os.mkdir(prefix.name,0o700,dir_fd=parent_fd);identity=os.stat(prefix.name,dir_fd=parent_fd,follow_symlinks=False)
   owned_fd=os.open(prefix.name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent_fd)
   opened=os.fstat(owned_fd)
@@ -397,6 +420,9 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
   policy=selection
   for path,value in ((project/'config/policy.json',policy),(runtime/'unconfigured-backends.json',initial_state),(prefix/'plugin.json',config)):
    write_file(tree,path.relative_to(prefix),(json.dumps(value,indent=2)+'\n').encode())
+  if managed is not None:
+   from runtime_scope import MANAGED_DENIAL
+   write_file(tree,MANAGED_DENIAL,(json.dumps(marker,indent=2)+'\n').encode())
   write_file(tree,'launcher.py',launcher)
   if planned is not None:
    host,core,_=planned
@@ -416,7 +442,10 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
    source=PACKAGE/name
    if source.is_file():write_file(tree,name,read_source(source))
   tree.verify();same_directory(prefix,owned_fd)
-  doctor(prefix) # Read-only validation of the NEW tree; never Runner/isolation.prepare.
+  if managed is None:doctor(prefix)
+  else:
+   # Persist the newly created directories before returning evidence to the owner.
+   for fd in reversed(list(tree.directories.values())):os.fsync(fd)
   tree.verify();same_directory(prefix,owned_fd)
  except BaseException:
   if identity is not None:
@@ -434,6 +463,7 @@ def prepare_prefix(prefix,*,sdk_python=None,dry_run=False,router_setup=None,rout
  return result
 
 def doctor(prefix):
+ _unmanaged(prefix)
  prefix=safe_path(prefix)
  path=prefix/'plugin.json';info=path.lstat()
  if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or info.st_size>32768:
@@ -860,6 +890,7 @@ def daemon_command(prefix):
 
 def admission(prefix):
  """Read the existing guard, not a namespace/cgroup/account execution probe."""
+ _unmanaged(prefix)
  _operator_imports()
  from backend_state import load_state
  from isolation_guard import environment
@@ -885,6 +916,7 @@ def admission(prefix):
 
 def activate_config(prefix,*,config=None,dry_run=False):
  """Explicit user-run NEW standard config. Never overwrite or register/start."""
+ _unmanaged(prefix,config)
  prefix=safe_path(prefix);target=Path(config) if config is not None else Path.home()/'.config/laf/plugin.json'
  target=target.expanduser()
  if not target.is_absolute() or '..' in target.parts or target.is_relative_to(PACKAGE):
@@ -953,6 +985,7 @@ def main(argv=None):
  parser.add_argument('--policy-sha256',help='Expected SHA256 of the policy source raw bytes')
  try:
   args=parser.parse_args(argv)
+  _unmanaged(args.prefix)
   selected={name for name in ('sdk_python','config','socket','model','native','sha256','workspace','source','policy_file','policy_sha256','code_mode_host_source','code_mode_host','code_mode_host_sha256','router_setup','router_setup_sha256','task_id','request_id','request_sha256','binding_sha256','plan_sha256') if getattr(args,name) is not None}
   allowed={'prepare':{'sdk_python','router_setup','router_setup_sha256'},'doctor':set(),'admission':set(),'activate-config':{'config'},'configure-orchestrator':set(),'configure-router':{'socket','model'},
            'configure-mailbox':{'task_id','request_id','request_sha256'},

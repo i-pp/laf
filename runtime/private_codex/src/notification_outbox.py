@@ -444,6 +444,8 @@ class NotificationOutbox:
                  max_attempts=8, lease_seconds=30.0, max_outbox_rows=MAX_OUTBOX_ROWS,
                  max_payload_store_bytes=MAX_OUTBOX_PAYLOAD_BYTES,
                  max_subscriptions=MAX_SUBSCRIPTIONS):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(db_path, source_db_path)
         self.path = Path(db_path).absolute()
         self.source_path = Path(source_db_path).absolute()
         if self.path == self.source_path:

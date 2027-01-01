@@ -179,7 +179,10 @@ def pipeline_held(runtime):
 
 
 class DaemonPipelineProxy:
-    def __init__(self, runtime): self.root = runtime
+    def __init__(self, runtime):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime)
+        self.root = runtime
     def dispatch(self, tool, arguments):
         validate_arguments(tool, arguments)
         return request(self.root, 'codex_pipeline', {'tool': tool, 'arguments': arguments},
@@ -189,6 +192,8 @@ class DaemonPipelineProxy:
 class HostTransport(StdioTransport):
     """A fixed native ELF in its own process group; track PID/start identities."""
     def __init__(self, binary, workspace=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(binary, workspace)
         super().__init__()
         self.COMMAND = (binary, 'app-server', '--listen', 'stdio://')
         self.workspace = workspace
@@ -272,6 +277,8 @@ class HostGateway:
     def __init__(self, runtime, binary, project, ordinary_busy, *, transport_factory=HostTransport,
                  notification_worker_factory=None, allow_external_notifications=False,
                  notification_runtime=None, resource_settings=None, resource_controller=None):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime, project)
         self.root, self.binary = Path(runtime), binary
         import scheduler
         self.resource_settings = resource_settings or scheduler.configuration(codex_pipeline=True)

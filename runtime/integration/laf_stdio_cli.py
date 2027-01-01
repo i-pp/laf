@@ -77,6 +77,11 @@ def main(argv=None):
   print('Select the first-roundtrip profile on its own. No runtime was opened.',file=sys.stderr);return 1
  if (args.allow_mailbox_grants and not args.allow_chat_mailbox) or (args.allow_laf_router and not (args.laf_router_unconfigured or args.laf_bootstrap_bindings) and (args.laf_router_socket is None or args.laf_router_state is None or not args.laf_router_model)) or ((not args.allow_laf_router or args.laf_router_unconfigured or args.laf_bootstrap_bindings) and any(x is not None for x in (args.laf_router_socket,args.laf_router_state,args.laf_router_model))) or ((args.laf_router_unconfigured or args.laf_bootstrap_bindings) and not args.allow_laf_router) or (args.laf_bootstrap_bindings and args.laf_router_unconfigured):
   print('Incomplete LAF stdio opt-in configuration; use --help. No runtime was opened.',file=sys.stderr);return 1
+ try:
+  from runtime_scope import require_unmanaged
+  require_unmanaged(args.runtime,args.runtime_project_root,args.laf_router_state,args.laf_router_socket)
+ except (OSError,ValueError):
+  print('LAF stdio runtime unavailable.',file=sys.stderr);return 1
  try:version=importlib.metadata.version('mcp')
  except importlib.metadata.PackageNotFoundError:version=None
  if version!=SUPPORTED_SDK:

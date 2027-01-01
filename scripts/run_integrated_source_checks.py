@@ -63,6 +63,7 @@ def main():
   codex_selection=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_codex_selection_boundary','test_codex_catalog_effort']),134,runner)
   bootstrap=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap'),40,runner)
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_bootstrap_bindings','test_native_recovery']),81,runner)
+  managed=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_managed_generation'),16,runner)
   first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),5,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
   history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),37,runner)
@@ -73,7 +74,7 @@ def main():
   combined=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_combined_setup_resources'),12,runner)
   shared_mock=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_shared_engine_mock'),21,runner)
  except ValueError as exc:print(json.dumps({'status':'failed','reason':str(exc)}));return 1
- print(json.dumps({'status':'passed','gate_oracles':gates,'source_cases':source,'codex_selection_cases':codex_selection,'bootstrap_cases':bootstrap,'binding_cases':bindings,'first_roundtrip_cases':first_roundtrip,'provider_feedback_cases':provider,'ordinary_feedback_cases':ordinary,'provider_history_cases':history,'test_isolation_cases':isolation,'resource_selector_cases':selector,'production_policy_cases':production,'combined_setup_cases':combined,'shared_engine_mock_cases':shared_mock,'bootstrap_scope':'source/tempfiles/fake native and peer; bounded stdlib copied doctor/config CLI children; no SDK/native/socket/service/model','scope':'source checks and isolated stdio/Unix-socket fixtures; fake Codex peer, SDK metadata, owner HTTP handler and controller; no real backend or service'}));return 0
+ print(json.dumps({'status':'passed','gate_oracles':gates,'source_cases':source,'codex_selection_cases':codex_selection,'bootstrap_cases':bootstrap,'binding_cases':bindings,'managed_generation_cases':managed,'first_roundtrip_cases':first_roundtrip,'provider_feedback_cases':provider,'ordinary_feedback_cases':ordinary,'provider_history_cases':history,'test_isolation_cases':isolation,'resource_selector_cases':selector,'production_policy_cases':production,'combined_setup_cases':combined,'shared_engine_mock_cases':shared_mock,'bootstrap_scope':'source/tempfiles/fake native and peer; bounded stdlib copied doctor/config CLI children; no SDK/native/socket/service/model','scope':'source checks and isolated stdio/Unix-socket fixtures; fake Codex peer, SDK metadata, owner HTTP handler and controller; no real backend or service'}));return 0
 if __name__ == '__main__':
     from source_test_isolation import entrypoint
     raise SystemExit(entrypoint('integrated', main))

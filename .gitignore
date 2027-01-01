@@ -35,6 +35,9 @@ runtime/
 # Modified 2026-12-24: expose only the new packaged recovery source.
 !/runtime/
 /runtime/*
+!/runtime/integration/
+/runtime/integration/*
+!/runtime/integration/laf_managed.py
 !/runtime/private_codex/
 /runtime/private_codex/*
 !/runtime/private_codex/src/

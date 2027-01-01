@@ -7,6 +7,8 @@ import sys
 
 
 def main():
+    from runtime_scope import require_unmanaged
+    require_unmanaged()
     expected_parent = int(sys.argv[1])
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG

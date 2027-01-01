@@ -13,6 +13,8 @@ from resources import counters, violation
 
 
 def main():
+    from runtime_scope import require_unmanaged
+    require_unmanaged(sys.argv[1])
     receipt, limits, owner = Path(sys.argv[1]), json.loads(sys.argv[2]), int(sys.argv[3])
     parent = os.getppid()
     ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0)

@@ -27,7 +27,7 @@ from pathlib import Path,PurePosixPath
 from check_release_names import MAX_FILE, MAX_TOTAL, check_member, check_name
 ROOT=Path(__file__).resolve().parents[1]
 EXECUTABLES={'laf','inference/laf_npu_service/build.sh','runtime/public_laf/laf','runtime/public_laf/inference/laf_npu_service/build.sh'}
-REQUIRED={'plugin.json','mcp.json','launcher.py','runtime/integration/laf_stdio_cli.py','runtime/integration/launch.py','runtime/public_laf/inference/laf_service/core.py','runtime/public_laf/inference/laf_service/server.py','SOURCE_ORIGIN.md','NOTICE','LICENSE'}
+REQUIRED={'plugin.json','mcp.json','launcher.py','runtime/integration/laf_stdio_cli.py','runtime/integration/laf_managed.py','runtime/integration/launch.py','runtime/public_laf/inference/laf_service/core.py','runtime/public_laf/inference/laf_service/server.py','SOURCE_ORIGIN.md','NOTICE','LICENSE'}
 def pairs(items):
  result={}
  for key,value in items:

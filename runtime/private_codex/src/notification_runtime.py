@@ -29,6 +29,8 @@ class NotificationRuntime:
                  allow_external_callbacks=False,
                  allow_external_notifications=False, poll_seconds=1.0,
                  local_single_user=False):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime)
         self.runtime_root = Path(runtime).expanduser().absolute()
         self.source_path = self.runtime_root / 'codex-pipeline.sqlite3'
         self.outbox_path = self.runtime_root / self.OUTBOX_NAME
@@ -238,6 +240,8 @@ def build_systemd_notification_runtime(runtime, *, events_transport=False,
     principals or an explicitly selected one-user local UID. Local UID mode
     is not remote identity and must never sit behind a shared Tunnel.
     """
+    from runtime_scope import require_unmanaged
+    require_unmanaged(runtime)
     if type(events_transport) is not bool:
         raise NotificationError('INVALID_NOTIFICATION_POLICY')
     if type(local_single_user) is not bool:
@@ -356,6 +360,8 @@ def make_host_gateway_factory(notification_runtime_factory):
 
     def create(runtime, binary, project, ordinary_busy):
         from codex_host import HostGateway
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime, project)
         components = notification_runtime_factory(runtime)
         if not isinstance(components, NotificationRuntime):
             raise NotificationError('INVALID_NOTIFICATION_RUNTIME')

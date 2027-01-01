@@ -34,7 +34,7 @@ from codex_pipeline import (TOOLS as PIPELINE_TOOLS, PipelineError,
                             tool_definitions as pipeline_tools, validate_arguments as pipeline_arguments)
 from experiments import (TOOLS as EXPERIMENT_TOOLS, EvidenceError, ExperimentStore,
                          tool_definitions as experiment_tools, validate_arguments as experiment_arguments)
-from runtime_scope import resolve_project_root, runtime_path as scoped_runtime_path
+from runtime_scope import require_unmanaged, resolve_project_root, runtime_path as scoped_runtime_path
 
 PROJECT = Path(__file__).resolve().parents[1]
 PROTOCOL = '2025-11-25'
@@ -190,6 +190,7 @@ class Adapter:
     def __init__(self, root, allow_writes=False, allow_chat_mailbox=False, allow_mailbox_grants=False,
                  allow_codex_pipeline=False, pipeline=None, allow_experiments=False,
                  runtime_project_root=None, backend_state_sha256=None, _bootstrap_stdio=False):
+        require_unmanaged(root, runtime_project_root)
         self.runtime_project_root = resolve_project_root(runtime_project_root)
         self.root = runtime_path(root, project_root=self.runtime_project_root)
         backend_state, backend_raw = load_state(self.root)
@@ -551,9 +552,10 @@ def main():
     parser.add_argument('--allow-experiments', action='store_true',
                         help='Read-only pinned experiment projections; requires private experiment-read-policy.json, default off')
     args = parser.parse_args()
-    os.umask(0o077)
     pipeline = None
     try:
+        require_unmanaged(args.runtime)
+        os.umask(0o077)
         if args.allow_codex_pipeline:
             from codex_host import DaemonPipelineProxy
             pipeline = DaemonPipelineProxy(runtime_path(args.runtime))

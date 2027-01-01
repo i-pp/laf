@@ -83,6 +83,8 @@ def load_runtime_grant(runtime,*,require_enabled=True):
 class GrantLedger:
     """Atomic bounded enforcement; no policy installation or public cancellation API."""
     def __init__(self,runtime,policy,*,enabled=False,clock=time.time,create=True):
+        from runtime_scope import require_unmanaged
+        require_unmanaged(runtime)
         if enabled is not True:raise GrantError('GRANTS_DISABLED')
         if not isinstance(policy,GrantPolicy):raise GrantError('INVALID_GRANT_POLICY')
         self.policy=GrantPolicy.from_dict(policy.metadata())

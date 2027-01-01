@@ -7,6 +7,8 @@ import sys
 
 
 def main():
+    from runtime_scope import require_unmanaged
+    require_unmanaged(sys.argv[1])
     root = Path(sys.argv[1]).resolve()
     auth_home = Path.home() / ".codex"
     target = root / "codex-home/auth.json"

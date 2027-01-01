@@ -586,6 +586,8 @@ class StdioTransport:
         return self
 
     def start(self):
+        from runtime_scope import require_unmanaged
+        require_unmanaged()
         if self._started or self._closed:
             raise ProtocolError("transport cannot be restarted")
         self._started = True

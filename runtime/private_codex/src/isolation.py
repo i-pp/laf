@@ -33,6 +33,8 @@ persistence = "none"
 
 
 def prepare(root, binary=None):
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     root = Path(root).expanduser().resolve()
     binary = str(Path(binary or shutil.which("codex") or "/missing-codex").resolve())
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -57,6 +59,8 @@ def prepare(root, binary=None):
 
 def launch(root, binary, args):
     """No token is opened by Python; a private mount binds auth without copying it."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     root = Path(root).resolve()
     if not all(shutil.which(x) for x in ["unshare", "mount", "setpriv", "bwrap"]):
         raise FileNotFoundError("Linux namespace tools and bubblewrap are required; no unisolated fallback")
@@ -96,6 +100,8 @@ def identity(root, binary):
 
 def isolated_launch(root, binary, args, *, access="read-only", authenticate=True):
     """Dedicated filesystem, with no coordinator or sibling workspace mounts."""
+    from runtime_scope import require_unmanaged
+    require_unmanaged(root)
     root = Path(root).resolve()
     executable = Path(binary).resolve()
     if executable.is_relative_to(Path(__file__).resolve().parents[1] / ".runtime"):
