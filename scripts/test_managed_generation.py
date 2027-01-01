@@ -23,6 +23,7 @@
 # Modified 2027-01-02: disposable unresolved claims and restart decisions.
 # Modified 2027-01-02: exercise private product v2 transactions and observation.
 # Modified 2027-01-02: interrupt initial owner preparation and first selection.
+# Modified 2027-01-02: v3 fixed metadata child and durable claim regressions.
 """Disposable owner files. Only the test peer supplies v1 selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
@@ -1778,6 +1779,205 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     self.exit_after_sync(self.b, record.parent if parent else record, after=record)
                     self.refused(self.b, self.read_a, self.a)
                     self.command(self.read_a, child=True)
+
+    def v3(self, action, prior, number=1, operation='c'):
+        args = self.request(prior, number)
+        args[0] = 'owner-' + action + '-v3'
+        args[args.index('--operation-id') + 1] = operation * 32
+        return args
+
+    def selected_v3(self):
+        self.paths()
+        self.control = self.owner / 'control-v3'
+        self.zero = self.command(['owner-prepare-v3', *self.base], 'prepared')
+        self.one = self.command(self.v3('select', self.zero, operation='1'), 'selected')
+        self.qualify = self.v3('qualify', self.one)
+        self.inspect = self.v3('inspect', self.one, operation='1')
+        self.next_step = self.v3('select', self.one, 2, '2')
+        self.claim = self.control / '1.claim.json'
+        self.terminal = self.control / '1.terminal.json'
+
+    def test_v3_exact_receipts_and_reopen(self):
+        self.selected_v3()
+        self.assertEqual(self.command(self.inspect, 'selected', child=True), self.one)
+        wrong_target = self.qualify.copy()
+        wrong_target[wrong_target.index('--generation') + 1] = self.second.name
+        self.refused(self.next_step, self.v3('qualify', self.one, operation='1'),
+                     self.v3('qualify', self.zero), wrong_target,
+                     self.qualify + ['--terminal', 'success'], self.qualify + ['--command', 'unused'])
+        qualified = self.command(self.qualify, 'qualified', child=True)
+        claim = dict(schema=3, phase='CLAIMED', sequence=1, operation_id='c' * 32,
+                     source_pin=self.source, target=self.zero['candidates'][0], selection_id='1' * 32,
+                     selected_receipt_pin=self.one['receipt_pin'],
+                     selected_sha256=hashlib.sha256((self.anchor / '1.json').read_bytes()).hexdigest())
+        self.assertEqual(self.claim.read_bytes(), packed(claim))
+        anchored = dict(claim, claim_pin=pin(self.claim))
+        external = self.anchor / self.claim.name
+        self.assertEqual(external.read_bytes(), packed(anchored))
+        terminal = dict(anchored, phase='QUALIFIED', claim_receipt_pin=pin(external))
+        self.assertEqual(self.terminal.read_bytes(), packed(terminal))
+        settled = self.anchor / self.terminal.name
+        self.assertEqual(settled.read_bytes(), packed(dict(terminal, terminal_pin=pin(self.terminal))))
+        self.assertEqual(qualified['receipt_pin'], pin(settled))
+        before = self.snapshot()
+        self.assertEqual(self.command(self.v3('inspect', qualified), 'qualified', child=True), qualified)
+        self.refused(self.inspect, self.qualify, self.next_step, self.v3('qualify', qualified, operation='d'),
+                     self.v3('select', qualified, 2, 'c'))
+        self.assert_denied(self.first, qualified['receipt_pin'])
+        self.assertEqual(before, self.snapshot())
+        second = self.command(self.v3('select', qualified, 2, '2'), 'selected')
+        self.assertEqual(second['history'][0], qualified['history'][0])
+        self.refused(self.v3('qualify', second, 2, 'c'))
+        final = self.command(self.v3('qualify', second, 2, 'd'), 'qualified')
+        self.assertEqual(self.command(self.v3('inspect', final, 2, 'd'), 'qualified', child=True), final)
+        self.assertEqual(pin(settled), qualified['receipt_pin'])
+        self.assert_denied(self.second, final['receipt_pin'])
+
+    def test_v3_no_adoption_or_command_downgrade(self):
+        self.paths()
+        managed.prepare(self.first)
+        self.refused(['owner-prepare-v3', *self.base])
+        self.select_a()
+        self.refused(['owner-prepare-v3', *self.base], self.v3('qualify', self.one),
+                     self.v3('inspect', self.one, operation='1'), self.v3('select', self.one, 2, '2'))
+        self.selected_v3()
+        self.refused(['owner-prepare', *self.base], self.request(self.one, 1, self.first),
+                     self.request(self.one, 2), ['owner-qualify', *self.qualify[1:]])
+        with patch.object(managed.boot, 'PACKAGE', self.first), patch('subprocess.Popen') as spawn:
+            self.refused(self.qualify)
+            spawn.assert_not_called()
+        self.assert_denied(self.first, self.one['receipt_pin'])
+        with self.assertRaises(ValueError), managed._owner(self.first):
+            self.fail('v1 accepted a v3 inventory')
+
+    def test_v3_child_alone_fences_then_unresolved_claim(self):
+        self.selected_v3()
+        children = []
+        def lost_parent(command, **kwargs):
+            self.assertEqual(command, ['/proc/self/exe', '-I', '-S', '-B', '-c', managed._VERIFIER])
+            self.assertEqual(kwargs['cwd'], ROOT / 'runtime/integration')
+            self.assertEqual(kwargs['env'], {})
+            self.assertTrue(kwargs['close_fds'])
+            lock, = kwargs['pass_fds']
+            self.assertTrue(os.path.samefile(lock, self.lock))
+            self.assertEqual(json.loads((self.anchor / self.claim.name).read_bytes())['claim_pin'],
+                             pin(self.claim))
+            # Lose the parent's journal and lock while the actual verifier
+            # still waits for its one input. Only the fixture owns the pipes.
+            children.append(_PeerProcess(command, **kwargs))
+            raise OSError('lost launch acknowledgement')
+        try:
+            with patch('subprocess.Popen', lost_parent):
+                self.command(self.qualify)
+            child, = children
+            self.assertIsNone(child.poll())
+            with self.lock.open('rb') as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            for child in children:
+                child.kill()
+                child.communicate(timeout=5)
+        self.assertLess(child.returncode, 0)
+        with self.lock.open('rb') as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse(self.terminal.exists())
+        self.refused_after_exit(self.inspect, self.qualify, self.next_step, candidates=(self.first,))
+
+    def test_v3_exact_reply_and_authoritative_exit_required(self):
+        # Real OS children: exact reply with failure, success with extra
+        # output, and clean process disappearance with no receipt.
+        for program, code in ((managed._VERIFIER + 'os._exit(71)', 71),
+                              (managed._VERIFIER + 'os.write(1, b"x")', 0),
+                              ('import sys; sys.stdin.buffer.read(4097)', 0)):
+            self.selected_v3()
+            children = []
+            def launch(command, **kwargs):
+                children.append(_PeerProcess(command, **kwargs))
+                return children[-1]
+            with patch.object(managed, '_VERIFIER', program), patch('subprocess.Popen', launch):
+                self.command(self.qualify)
+            child, = children
+            self.assertEqual(child.returncode, code)
+            self.assertTrue(child.stdin.closed and child.stdout.closed)
+            self.assertTrue((self.anchor / self.claim.name).is_file())
+            self.assertFalse(self.terminal.exists())
+            self.refused(self.qualify, self.next_step)
+
+    def test_v3_independent_child_rechecks_files(self):
+        for changed in ('generation', 'receipt'):
+            self.selected_v3()
+            children = []
+            def drift(command, **kwargs):
+                path = self.first / 'launcher.py' if changed == 'generation' else self.anchor / '1.json'
+                path.write_bytes(path.read_bytes() + b' ')
+                children.append(_PeerProcess(command, **kwargs))
+                return children[-1]
+            with patch('subprocess.Popen', drift):
+                self.command(self.qualify)
+            child, = children
+            self.assertEqual(child.returncode, 1)
+            self.assertTrue(child.stdin.closed and child.stdout.closed)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+            self.assertFalse(self.terminal.exists())
+            self.refused(self.qualify, self.next_step)
+
+    def test_v3_sync_order_close_and_revalidation(self):
+        self.selected_v3()
+        children, observed = [], []
+        sync = os.fsync
+        def observe(fd):
+            with self.lock.open('rb') as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            sync(fd)
+            observed.append(os.fstat(fd).st_ino)
+        def launch(command, **kwargs):
+            self.assertEqual(observed, [p.stat().st_ino for p in (
+                self.claim, self.control, self.anchor / self.claim.name, self.anchor)])
+            children.append(_PeerProcess(command, **kwargs))
+            return children[-1]
+        qualify = managed._qualify
+        def after_reap(*args):
+            qualify(*args)
+            child, = children
+            self.assertTrue(child.stdin.closed and child.stdout.closed)
+            self.assertEqual(child.returncode, 0)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(child.pid, os.WNOHANG)
+            self.claim.write_bytes(b'{}')
+        with patch('os.fsync', observe), patch('subprocess.Popen', launch), \
+                patch.object(managed, '_qualify', after_reap):
+            self.command(self.qualify)
+        self.assertEqual(len(observed), 4)
+        self.assertEqual(self.claim.read_bytes(), b'{}')
+        self.assertFalse(self.terminal.exists())
+        self.refused(self.inspect, self.next_step, self.qualify)
+
+    def test_v3_incomplete_or_malformed_history(self):
+        self.selected_v3()
+        qualified = self.command(self.qualify, 'qualified')
+        inspect = self.v3('inspect', qualified)
+        advance = self.v3('select', qualified, 2, '2')
+        # In-place writes leave directory stamps intact, so these cases
+        # exercise the record checks even with a current directory proof.
+        self.terminal.write_bytes(self.terminal.read_bytes() + b' ')
+        self.refused(inspect, advance, self.qualify)
+        # Move backwards through the proof chain. Each newly damaged file
+        # must be verified before the previously damaged tail can be read.
+        for path, bad in ((self.anchor / self.claim.name, b'{'), (self.claim, b'{"phase":"UNKNOWN"}'),
+                          (self.claim, b'x' * 4097)):
+            path.write_bytes(bad)
+            self.refused(inspect, advance, self.qualify)
+        self.claim.unlink()
+        self.refused(inspect, advance, self.qualify)
+        for phase in ('claim', 'terminal'):
+            self.selected_v3()
+            record = self.anchor / '1.claim.json' if phase == 'claim' else self.terminal
+            self.exit_after_sync(self.qualify, record.parent, after=record)
+            self.assertTrue(record.exists())
+            self.assertEqual(self.terminal.exists(), phase == 'terminal')
+            self.assertFalse((self.anchor / self.terminal.name).exists())
+            self.refused(self.inspect, self.next_step, self.qualify)
 
 
 if __name__ == '__main__':

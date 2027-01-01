@@ -20,7 +20,8 @@
 
 # Added 2027-01-01: private, offline managed generation evidence only.
 # Modified 2027-01-02: separate, externally anchored two-generation owner journal.
-"""Denied generations. See owner-source, owner-prepare, owner-select and owner-inspect."""
+# Modified 2027-01-02: v3 one-shot, offline qualification of selected metadata.
+"""Denied generations. Only fresh v3 journals support owner-qualify-v3."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -28,7 +29,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import time
 
 import laf_bootstrap as boot
 
@@ -248,8 +251,8 @@ def preflight(prefix, *, receipt_pin):
     return dict(result, selector_verified=True, code='MANAGED_EXECUTION_DISABLED')
 
 
-# v2 has a disjoint inventory. Its control directory also fences v1 _owner_pin.
-CONTROL = 'control-v2'
+# The exact control directory also fences v1 _owner_pin.
+CONTROLS = {2: 'control-v2', 3: 'control-v3'}
 
 
 def _inventory(fd, names):
@@ -304,7 +307,7 @@ def _issue(parent, name, raw):
 
 
 def _candidate(root, prefix, source):
-    # No rollback of a partial v2 preparation. No setup or activation options.
+    # No rollback of a partial preparation. No setup or activation options.
     with ExitStack() as stack:
         base = _directory(stack, root, prefix.name, True)
         tree = boot.NewTree(os.dup(base))
@@ -325,8 +328,9 @@ def _candidate(root, prefix, source):
 class _Journal:
     """One open common lock. Only acknowledged pins can start another step."""
 
-    def __init__(self, stack, args):
+    def __init__(self, stack, args, *, retained_lock=None):
         self.args = args
+        self.control_name = CONTROLS[args.version]
         new = args.action == 'owner-prepare'
         self.prefixes = (args.first, args.second)
         root = args.first.parent
@@ -351,10 +355,14 @@ class _Journal:
             return _directory(stack, parents[path], path.name, new)
 
         self.root = external(root)
-        self.control = _directory(stack, self.root, CONTROL, new)
+        self.control = _directory(stack, self.root, self.control_name, new)
         if new:
             created = _issue(self.root, LOCK, b'')
-        self.lock = existing_lock(stack, self.root, LOCK, shared=args.action == 'owner-inspect')
+        if retained_lock is None:
+            self.lock = existing_lock(stack, self.root, LOCK, shared=args.action == 'owner-inspect')
+        else:
+            _require(args.version == 3 and args.action == 'verify-claim')
+            self.lock = retained_lock  # The parent's open description, checked by identity().
         if new:
             boot.same_directory(root, self.root)
             _require(_file(self.root, LOCK, 0) == created)
@@ -363,7 +371,7 @@ class _Journal:
         self.records = {self.control: {}, self.anchor: {}}
         self.stamps = self.directory_stamps()
         if new:
-            _inventory(self.root, (LOCK, CONTROL))
+            _inventory(self.root, (LOCK, self.control_name))
             _inventory(self.control, ())
             _inventory(self.anchor, ())
         else:
@@ -377,7 +385,7 @@ class _Journal:
     def identity(self):
         root = self.args.first.parent
         identities = []
-        for path, fd in ((root, self.root), (root / CONTROL, self.control), (self.args.anchor, self.anchor)):
+        for path, fd in ((root, self.root), (root / self.control_name, self.control), (self.args.anchor, self.anchor)):
             boot.same_directory(path, fd)
             info = os.fstat(fd)
             _require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
@@ -385,7 +393,7 @@ class _Journal:
         _, lock_pin = _file(self.root, LOCK, 0)
         _require(file_identity(os.fstat(self.lock)) ==
                  file_identity(os.stat(LOCK, dir_fd=self.root, follow_symlinks=False)))
-        return _digest([2, identities, lock_pin])
+        return _digest([self.args.version, identities, lock_pin])
 
     def directory_stamps(self):
         return {fd: file_identity(os.fstat(fd)) for fd in self.records}
@@ -410,7 +418,7 @@ class _Journal:
             _inventory(fd, files)
             for name, expected in files.items():
                 _require(_file(fd, name) == expected)
-        _inventory(self.root, (LOCK, CONTROL, *(p.name for p in self.prefixes)))
+        _inventory(self.root, (LOCK, self.control_name, *(p.name for p in self.prefixes)))
         _require(self.identity() == self.owner and self.directory_stamps() == self.stamps
                  and file_identity(os.fstat(self.root)) == self.root_stamp)
 
@@ -426,29 +434,37 @@ class _Journal:
         self.records[fd][name] = record
         return record[1]
 
+    def operation(self, name, issue):
+        if issue:
+            operation = self.args.operation_id
+        else:
+            raw, pin = _file(self.control, name)
+            record = boot.decode(raw)
+            _require(type(record) is dict)
+            operation = record.get('operation_id')
+            self.records[self.control][name] = raw, pin
+        _require(type(operation) is str and re.fullmatch('[0-9a-f]{32}', operation)
+                 and operation not in self.operations)
+        self.operations.add(operation)
+        return operation
+
+    def intent(self, name, value, issue):
+        if issue:
+            return self.record(self.control, name, value, True)
+        raw, pin = self.records[self.control][name]
+        _require(raw == _canonical(value))
+        return pin
+
     def step(self, number, previous, issue):
         # The caller fixes the sequence, never scan for a plausible latest file.
         # Keep both selectors: publication is exclusive, never an overwrite.
         name = f'{number}.prepared.json'
-        if issue:
-            operation = self.args.operation_id
-        else:
-            raw, prepared_pin = _file(self.control, name)
-            prepared = boot.decode(raw)
-            _require(type(prepared) is dict)
-            operation = prepared.get('operation_id')
-        _require(type(operation) is str and re.fullmatch('[0-9a-f]{32}', operation)
-                 and operation not in self.operations)
-        self.operations.add(operation)
-        selector = dict(schema=2, sequence=number, operation_id=operation,
+        operation = self.operation(name, issue)
+        selector = dict(schema=self.args.version, sequence=number, operation_id=operation,
                         source_pin=self.args.source_pin, target=self.evidence[number - 1])
-        intent = dict(schema=2, phase='PREPARED', operation_id=operation, sequence=number,
+        intent = dict(schema=self.args.version, phase='PREPARED', operation_id=operation, sequence=number,
                       prior=previous, selector=selector)
-        if issue:
-            prepared_pin = self.record(self.control, name, intent, True)
-        else:
-            _require(raw == _canonical(intent))
-            self.records[self.control][name] = raw, prepared_pin
+        prepared_pin = self.intent(name, intent, issue)
         selector_pin = self.record(self.control, f'{number}.selector.json', selector, issue)
         commit = dict(selector, phase='COMMITTED', prepared_pin=prepared_pin,
                       selector_pin=selector_pin, prior_receipt_pin=previous['receipt_pin'])
@@ -460,11 +476,42 @@ class _Journal:
         # Even deletion of a journal tail changes the caller's directory proof.
         return _digest([receipt_pin, self.stamps[self.control], self.stamps[self.anchor]])
 
+    def claim(self, selected, issue):
+        _require(self.args.version == 3)
+        number = selected['sequence']
+        name = f'{number}.claim.json'
+        operation = self.operation(name, issue)
+        raw, selected_pin = self.records[self.anchor][f'{number}.json']
+        _require(selected_pin == selected['receipt_pin'])
+        claim = dict(schema=3, phase='CLAIMED', sequence=number, operation_id=operation,
+                     source_pin=self.args.source_pin, target=selected['target'],
+                     selection_id=selected['operation_id'], selected_receipt_pin=selected_pin,
+                     selected_sha256=state_sha256(raw))
+        claim_pin = self.intent(name, claim, issue)
+        anchored = dict(claim, claim_pin=claim_pin)
+        receipt = self.record(self.anchor, name, anchored, issue)
+        return dict(anchored, phase='QUALIFIED', claim_receipt_pin=receipt)
+
+    def qualification(self, selected, issue):
+        terminal = self.claim(selected, issue)
+        if issue:
+            # Re-read both durable claims, the selected receipt and the trees
+            # before handing the same exclusive description to the verifier.
+            self.verify()
+            receipt = terminal['claim_receipt_pin']
+            _qualify(self.lock, self.args, self.current_pin(receipt), terminal)
+        # record() revalidates again before either exclusive publication.
+        name = f"{selected['sequence']}.terminal.json"
+        terminal_pin = self.record(self.control, name, terminal, issue)
+        anchored = dict(terminal, terminal_pin=terminal_pin)
+        receipt = self.record(self.anchor, name, anchored, issue)
+        return dict(anchored, receipt_pin=receipt)
+
     def run(self):
         args = self.args
         new = args.action == 'owner-prepare'
         selecting = args.action == 'owner-select'
-        manifest = dict(schema=2, sequence=0, owner_pin=self.owner, root=self.root_stamp,
+        manifest = dict(schema=args.version, sequence=0, owner_pin=self.owner, root=self.root_stamp,
                         source_pin=args.source_pin, candidates=self.evidence)
         initial = self.record(self.anchor, '0.json', manifest, new)
         state = dict(sequence=0, receipt_pin=initial, target=None, selector_pin=None)
@@ -474,31 +521,128 @@ class _Journal:
             prior_count = number - 1 if selecting else number
             for index in range(1, prior_count + 1):
                 state = self.step(index, state, False)
+                # A v3 successor always requires the previous qualification.
+                # Inspect can prove either selection or settlement with its
+                # exact acknowledged pin. Never choose a state by scanning.
+                if args.version == 3 and (index < number or (
+                        args.action == 'owner-inspect' and state['receipt_pin'] != args.receipt_pin)):
+                    state = self.qualification(state, False)
                 history.append(state)
+            if args.action == 'verify-claim':
+                response = self.claim(state, False)
+                _require(response['claim_receipt_pin'] == args.receipt_pin
+                         and response['operation_id'] == args.operation_id
+                         and response['target']['generation'] == args.generation)
+                self.verify()
+                return response
             _require(state['receipt_pin'] == args.receipt_pin)
             if selecting:
                 _require(args.generation == self.prefixes[number - 1].name)
                 state = self.step(number, state, True)
                 history.append(state)
+            elif args.action == 'owner-qualify':
+                _require(state['target']['generation'] == args.generation)
+                state = self.qualification(state, True)
+                history[-1] = state
             _require(state['operation_id'] == args.operation_id
                      and any(item['target']['generation'] == args.generation for item in history))
         self.verify()
         status = 'prepared'
         if not new:
             status = 'selected' if state['target']['generation'] == args.generation else 'retired'
+            if status == 'selected' and state.get('phase') == 'QUALIFIED':
+                status = 'qualified'
         return dict(status=status, execution_ready=False, sequence=state['sequence'],
                     receipt_pin=state['receipt_pin'], current_pin=self.current_pin(state['receipt_pin']),
                     candidates=self.evidence, history=history)
 
 
+# Linux only. Re-exec the running trusted interpreter with no inherited
+# environment or site hooks. No managed path is an import or program path.
+_VERIFIER = """
+import os, resource, signal, sys
+resource.setrlimit(resource.RLIMIT_AS, (256 << 20, 256 << 20))
+resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+signal.alarm(20)
+sys.path.insert(0, os.getcwd())
+import laf_managed
+laf_managed._verify_claim()
+"""
+
+
+def _verify_claim():
+    """Private, read-only child. Reconstruct the response from disk."""
+    raw = sys.stdin.buffer.read(4097)
+    _require(len(raw) <= 4096)
+    data = boot.decode(raw)
+    _require(type(data) is dict and raw == _canonical(data) and set(data) == {
+        'lock', 'first', 'second', 'anchor', 'first_pin', 'second_pin', 'source_pin',
+        'receipt_pin', 'current_pin', 'sequence', 'operation_id', 'generation'})
+    lock = data.pop('lock')
+    _require(type(lock) is int and lock > 2 and data['sequence'] in ('1', '2'))
+    for key in ('first', 'second', 'anchor'):
+        data[key] = Path(data[key])
+    args = argparse.Namespace(action='verify-claim', version=3, **data)
+    with ExitStack() as stack:
+        response = _Journal(stack, args, retained_lock=lock).run()
+    output = _canonical(response)
+    _require(len(output) <= 4096 and os.write(1, output) == len(output))
+
+
+def _qualify(lock, args, current_pin, expected):
+    request = _canonical(dict(lock=lock, first=str(args.first), second=str(args.second),
+                              anchor=str(args.anchor), source_pin=args.source_pin,
+                              first_pin=args.first_pin, second_pin=args.second_pin,
+                              sequence=args.sequence, operation_id=args.operation_id,
+                              generation=args.generation, current_pin=current_pin,
+                              receipt_pin=expected['claim_receipt_pin']))
+    response = _canonical(expected)
+    _require(lock > 2 and max(len(request), len(response)) <= 4096)
+    deadline = time.monotonic() + 20
+    child = subprocess.Popen(['/proc/self/exe', '-I', '-S', '-B', '-c', _VERIFIER],
+                             cwd=boot.RUNTIME / 'integration', env={}, close_fds=True,
+                             pass_fds=(lock,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, bufsize=0)
+    try:
+        with child.stdout, child.stdin:
+            # One Linux PIPE_BUF frame each way. Never accumulate output or
+            # wait indefinitely for EOF, even on an unexpected extra writer.
+            os.set_blocking(child.stdin.fileno(), False)
+            _require(child.stdin.write(request) == len(request))
+            child.stdin.close()
+            # Popen.wait can synthesize exit 0 on ECHILD. Collect the real
+            # status and reap in one syscall. Only this owner waits on pid.
+            while time.monotonic() < deadline:
+                pid, status = os.waitpid(child.pid, os.WNOHANG)
+                if pid == child.pid:
+                    child.returncode = os.waitstatus_to_exitcode(status)
+                    break
+                time.sleep(0.01)
+            else:
+                raise TimeoutError
+            _require(child.returncode == 0)
+            os.set_blocking(child.stdout.fileno(), False)
+            _require(child.stdout.read(4097) == response and child.stdout.read(1) == b'')
+        _require(child.stdin.closed and child.stdout.closed)
+    finally:
+        if child.returncode is None:
+            try:
+                child.kill()
+            finally:
+                child.wait(timeout=5)
+
+
 def _owner_command(argv):
     parser = boot.Parser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('action', choices=('owner-source', 'owner-prepare', 'owner-select', 'owner-inspect'))
+    actions = ('owner-prepare', 'owner-select', 'owner-inspect')
+    parser.add_argument('action', choices=('owner-source', *actions, 'owner-qualify-v3',
+                                           *(name + '-v3' for name in actions)))
     if argv[0] != 'owner-source':
         for name in ('first', 'second', 'anchor'):
             parser.add_argument('--' + name, type=Path, required=True)
         parser.add_argument('--source-pin', required=True)
-        if argv[0] != 'owner-prepare':
+        if argv[0] not in ('owner-prepare', 'owner-prepare-v3'):
             for name in ('first-pin', 'second-pin', 'receipt-pin', 'current-pin', 'operation-id', 'generation'):
                 parser.add_argument('--' + name, required=True)
             parser.add_argument('--sequence', choices=('1', '2'), required=True)
@@ -507,6 +651,8 @@ def _owner_command(argv):
     args = parser.parse_args(argv)
     if args.action == 'owner-source':
         return dict(status='source', execution_ready=False, source_pin=_owner_source()[2])
+    args.version = 3 if args.action.endswith('-v3') else 2
+    args.action = args.action.removesuffix('-v3')
     for name, value in vars(args).items():
         if name.endswith('_pin'):
             _require(re.fullmatch('[0-9a-f]{64}', value))
@@ -519,7 +665,7 @@ def main(argv=None):
     if argv and argv[0].startswith('owner-'):
         try:
             result = _owner_command(argv)
-        except (OSError, ValueError, RuntimeError, SyntaxError, OverflowError):
+        except (OSError, ValueError, RuntimeError, SyntaxError, OverflowError, subprocess.SubprocessError):
             print(json.dumps(dict(status='ambiguous', execution_ready=False)))
             return 1
         print(json.dumps(result))
