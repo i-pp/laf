@@ -111,4 +111,18 @@ class Assembly(unittest.TestCase):
    self.assertTrue(p.selected(name),name)
   for name in ('private_codex/.runtime/auth.json','private_codex/policy-snapshot/auth.json'):
    self.assertFalse(p.selected(name),name)
+ def test_bootstrap_requires_every_managed_dependency(self):
+  dependencies={'integration/laf_managed.py','private_codex/src/native_recovery.py','private_codex/src/backend_state.py','private_codex/src/bundled_policy.py'}|{'private_codex/policy-snapshot/'+name for name in ('manifest.json','docs/ai/orchestration.md','docs/ai/policies.md','agents/README.md','LICENSE','NOTICE')}
+  with tempfile.TemporaryDirectory(dir=Path.home()) as d:
+   root=Path(d)
+   for missing in (None,*sorted(dependencies)):
+    with self.subTest(missing=missing):
+     z=root/'source.zip'
+     with zipfile.ZipFile(z,'w') as f:
+      for path in sorted(p.REQUIRED|dependencies|{'integration/laf_bootstrap.py'}):
+       if path!=missing:f.writestr('stdio/'+path,'# synthetic source only\n')
+     digest=hashlib.sha256(z.read_bytes()).hexdigest()
+     if missing is None:self.assertIn('integration/laf_managed.py',p.source_members(z,digest))
+     else:
+      with self.assertRaisesRegex(p.PackageError,'incomplete|complete licensed policy snapshot'):p.source_members(z,digest)
 if __name__=='__main__':unittest.main(verbosity=2)

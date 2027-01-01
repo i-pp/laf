@@ -63,7 +63,7 @@ def main():
   codex_selection=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_codex_selection_boundary','test_codex_catalog_effort']),134,runner)
   bootstrap=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap'),40,runner)
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_bootstrap_bindings','test_native_recovery']),81,runner)
-  managed=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_managed_generation'),14,runner)
+  managed=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_managed_generation'),16,runner)
   first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),5,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
   history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),37,runner)

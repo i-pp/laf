@@ -78,7 +78,6 @@ def check_unmanaged(path):
    try:(root/'runtime/private_codex/.runtime/main/managed-generation-denied.json').lstat()
    except (FileNotFoundError,NotADirectoryError):pass
    else:raise ConfigError('Managed generation execution is blocked')
-   if not ((root/'runtime/private_codex/src/daemon.py').is_file() and (root/'runtime/private_codex/.runtime/main').is_dir()):continue
    # The source package can also contain an ordinary public plugin.json.
    # Inspect only bounded regular metadata for the explicit refusal signal.
    try:fd=os.open(root/'plugin.json',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
@@ -88,9 +87,10 @@ def check_unmanaged(path):
     if not stat.S_ISREG(info.st_mode) or info.st_uid not in (0,os.getuid()) or not 0<info.st_size<=32768:continue
     raw=os.read(fd,32769)
     if len(raw)!=info.st_size:continue
-    try:value=decode(raw)
+    # Retain duplicate/contradictory fields for refusal, not acceptance.
+    try:pairs=json.loads(raw,object_pairs_hook=tuple)
     except (ValueError,RecursionError):continue
-    if isinstance(value,dict) and (value.get('schema')==3 or value.get('profile')=='managed-generation'):
+    if isinstance(pairs,tuple) and any((key=='schema' and value==3) or (key=='profile' and value=='managed-generation') for key,value in pairs):
      raise ConfigError('Managed generation execution is blocked')
    finally:os.close(fd)
 

@@ -346,7 +346,8 @@ class Managed(unittest.TestCase):
                 with patch.object(sys, 'argv', ['runner', *flags, *command]), self.assertRaises(SystemExit) as error:
                     runner.main()
                 self.assertEqual(error.exception.code, 2)
-        self.assertEqual(list((runtime / 'logs').iterdir()), [])
+        if (runtime / 'logs').is_dir():
+            self.assertEqual(list((runtime / 'logs').iterdir()), [])
         self.assertFalse(database.exists())
 
     def test_actual_entries_refuse_selected_retired_prepared_and_missing_markers(self):
@@ -406,6 +407,58 @@ class Managed(unittest.TestCase):
             with patch.object(runtime_scope, 'PROJECT', project), \
                     self.assertRaisesRegex(ValueError, 'Managed generation'):
                 runtime_scope.require_unmanaged(self.parent / 'unrelated')
+
+    def test_explicit_profile_refuses_with_partial_runtime_missing(self):
+        import runtime_scope
+        for name in ('scheduler.configuration', 'development_poc.configure', 'runner.prepare',
+                     'notification_runtime.NotificationRuntime', 'oauth_auth.OAuthJWTVerifier.from_environment',
+                     'laf_mcp.router.Router', 'laf_mcp.receipts.Receipts', 'threading.Thread.start'):
+            self.enterContext(patch(name, side_effect=AssertionError('Reached ' + name)))
+        moved_root = self.parent / 'partial-profile'
+        self.owner.rename(moved_root)
+        prefix = moved_root / self.first.name
+        (prefix / runtime_scope.MANAGED_DENIAL).unlink()
+        daemon = prefix / 'runtime/private_codex/src/daemon.py'
+        runtime = prefix / managed.RUNTIME
+        launcher = runpy.run_path(str(prefix / 'launcher.py'))
+        portable = runpy.run_path(str(managed.boot.PACKAGE / 'packaging/portable_launcher.py'))
+        for missing in ((daemon,), (runtime,), (daemon, runtime)):
+            with self.subTest(missing=missing):
+                backups = [(path, path.with_name(path.name + '.missing')) for path in missing]
+                for path, backup in backups:
+                    path.rename(backup)
+                try:
+                    self.assert_entries_blocked(prefix)
+                    for path, _ in backups:
+                        self.assertFalse(path.exists())
+                    for candidate in (launcher, portable):
+                        with self.assertRaisesRegex(ValueError, 'Managed generation'):
+                            candidate['check_unmanaged'](prefix)
+                finally:
+                    for path, backup in reversed(backups):
+                        backup.rename(path)
+        # A contradictory or repeated top-level field is not a permission.
+        marker = prefix / 'plugin.json'
+        for raw in (b'{"profile":"managed-generation","profile":"integrated-32","schema":2}',
+                    b'{"schema":3,"schema":2,"profile":"integrated-32"}'):
+            marker.write_bytes(raw)
+            self.assert_entries_blocked(prefix)
+            for candidate in (launcher, portable):
+                with self.assertRaisesRegex(ValueError, 'Managed generation'):
+                    candidate['check_unmanaged'](prefix)
+
+    def test_trusted_source_sample_drift_is_blocked(self):
+        proof = self.peer()
+        original = managed._source
+        count = 0
+        def changed(*args):
+            nonlocal count
+            count += 1
+            payload, launcher, marker = original(*args)
+            return payload, launcher + (b' ' if count == 2 else b''), marker
+        with patch.object(managed, '_source', changed):
+            self.check(proof)
+        self.assertEqual(count, 2)
 
     def test_copied_stale_launcher_and_worker_entries(self):
         prefix = self.first

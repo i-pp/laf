@@ -678,7 +678,9 @@ frontend, daemon, provider or model.
   The independent public Router and service programs are omitted. There is
   no SDK selection or activation command for this profile.
 * `preflight --prefix P --receipt-pin R` holds the existing common shared
-  lock through read-only validation and rechecks. It always exits 1 with
+  lock through read-only validation and source rechecks. These are sampled
+  observations, not a continuous snapshot; the trusted source must not be
+  changed during preflight. It always exits 1 with
   `status=blocked` and `execution_ready=false`. Only an exact match reports
   `selector_verified=true` and `MANAGED_EXECUTION_DISABLED`. Missing evidence,
   contention, PREPARED, a retired generation, drift or ambiguity cannot
@@ -701,6 +703,9 @@ file and directory identities. Extra state, including any ledger, is refused.
 The reserved layout blocks normal entry even if a marker or backend binding
 disappears. Explicit managed profile metadata and the independently pinned
 private runtime denial marker each also refuse after a simple prefix rename.
+The explicit profile is sufficient even when the daemon source or runtime
+directory is missing; duplicate or contradictory top-level marker fields do
+not erase the refusal signal. Ordinary public metadata is not a private profile.
 The guard checks the executing project and supplied paths, but preflight still
 requires the original protected owner root and pins. Removing both signals and
 renaming a copy can make it indistinguishable from an intentionally unmarked

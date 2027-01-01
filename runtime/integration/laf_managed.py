@@ -230,6 +230,7 @@ def preflight(prefix, *, receipt_pin):
             selection = _selection(directory, evidence, receipt_pin)
             _require(_generation(directory, prefix, source) == evidence)
             _require(_selection(directory, evidence, receipt_pin) == selection)
+            _require(_source(prefix, owner) == source)
     except (OSError, ValueError, RuntimeError, SyntaxError):
         return result
     return dict(result, selector_verified=True, code='MANAGED_EXECUTION_DISABLED')

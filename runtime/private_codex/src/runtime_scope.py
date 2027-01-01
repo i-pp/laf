@@ -51,7 +51,7 @@ MANAGED_DENIAL = Path('runtime/private_codex/.runtime/main/managed-generation-de
 
 def _managed_signal(path):
     # This is a refusal-only signal; no path or file authorizes execution.
-    # Inspect only the fixed prepared-prefix layout, never arbitrary plugin files.
+    # An explicit private profile remains a refusal signal without its siblings.
     for root in (path, *path.parents):
         try:
             (root / MANAGED_DENIAL).lstat()
@@ -59,9 +59,6 @@ def _managed_signal(path):
             pass
         else:
             return True
-        if not ((root / 'runtime/private_codex/src/daemon.py').is_file()
-                and (root / 'runtime/private_codex/.runtime/main').is_dir()):
-            continue
         try:
             fd = os.open(root / 'plugin.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -76,15 +73,13 @@ def _managed_signal(path):
             raw = os.read(fd, 32769)
             if len(raw) != info.st_size:
                 continue
-            def pairs(items):
-                result = {}
-                for key, value in items:
-                    if key in result:
-                        raise ValueError('Duplicate configuration field')
-                    result[key] = value
-                return result
-            value = json.loads(raw, object_pairs_hook=pairs)
-            if isinstance(value, dict) and (value.get('schema') == 3 or value.get('profile') == 'managed-generation'):
+            # Keep all top-level pairs: duplicate or contradictory fields
+            # cannot erase an explicit refusal signal. Arrays remain lists.
+            pairs = json.loads(raw, object_pairs_hook=tuple)
+            if isinstance(pairs, tuple) and any(
+                    (key == 'schema' and value == 3) or
+                    (key == 'profile' and value == 'managed-generation')
+                    for key, value in pairs):
                 return True
         except (OSError, ValueError, UnicodeError, RecursionError):
             # Actual launcher configuration validation remains separate. With
