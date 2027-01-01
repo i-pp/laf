@@ -24,23 +24,28 @@
 # Modified 2027-01-02: exercise private product v2 transactions and observation.
 # Modified 2027-01-02: interrupt initial owner preparation and first selection.
 # Modified 2027-01-02: v3 fixed metadata child and durable claim regressions.
+# Modified 2027-01-02: observe v3 owner exit, child limits and lost wait status.
 """Disposable owner files. Only the test peer supplies v1 selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import errno
 import fcntl
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import resource
 import runpy
 import select
+import signal
 import stat
 import subprocess
 from subprocess import Popen as _PeerProcess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1978,6 +1983,183 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertEqual(self.terminal.exists(), phase == 'terminal')
             self.assertFalse((self.anchor / self.terminal.name).exists())
             self.refused(self.inspect, self.next_step, self.qualify)
+
+    def assert_v3_unresolved(self):
+        with self.lock.open('rb') as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        claim = json.loads(self.claim.read_bytes())
+        self.assertEqual(claim['phase'], 'CLAIMED')
+        self.assertEqual((self.anchor / self.claim.name).read_bytes(),
+                         packed(dict(claim, claim_pin=pin(self.claim))))
+        for directory in (self.control, self.anchor):
+            self.assertFalse((directory / self.terminal.name).exists())
+        before = self.snapshot()
+        for args in (self.inspect, self.qualify, self.next_step):
+            self.command(args, child=True)
+            self.assertEqual(before, self.snapshot())
+
+    def test_v3_owner_exits_while_fixed_child_holds_lock(self):
+        from source_test_isolation import require_isolated
+        require_isolated()
+        self.selected_v3()
+        # Only the test holds the input writer. The owner opens the lock
+        # after exec and dies before sending a request or running cleanup.
+        program = """
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import laf_managed
+spawn = subprocess.Popen
+def interrupt(command, **kwargs):
+    lock, = kwargs['pass_fds']
+    if (command != ['/proc/self/exe', '-I', '-S', '-B', '-c', laf_managed._VERIFIER]
+            or not kwargs['close_fds'] or not os.path.samefile(lock, sys.argv[2])):
+        os._exit(70)
+    kwargs['stdin'] = 0
+    child = spawn(command, **kwargs)
+    os.write(1, str(child.pid).encode())
+    os._exit(71)
+subprocess.Popen = interrupt
+sys.exit(laf_managed.main(sys.argv[3:]))
+"""
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as gate, os.fdopen(writer, 'wb') as release:
+            owner = subprocess.run([sys.executable, '-I', '-B', '-c', program, self.script,
+                                    self.lock, *self.qualify], stdin=gate, capture_output=True, timeout=60)
+            self.assertEqual((owner.returncode, owner.stderr), (71, b''))
+            pidfd = os.pidfd_open(int(owner.stdout))
+            self.addCleanup(os.close, pidfd)
+            exited = select.poll()
+            exited.register(pidfd, select.POLLIN)
+            try:
+                self.assertFalse(exited.poll(0))
+                with self.lock.open('rb') as other:
+                    for mode in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(other, mode | fcntl.LOCK_NB)
+                before = self.snapshot()
+                self.command(self.next_step, child=True)
+                self.assertEqual(before, self.snapshot())
+                self.assertFalse(exited.poll(0))
+            finally:
+                release.close()
+                self.assertTrue(dict(exited.poll(5000)).get(pidfd, 0) & select.POLLIN)
+        self.assert_v3_unresolved()
+
+    def limited_verifier(self, suffix, expected, *, launch_delay=0):
+        from source_test_isolation import require_isolated
+        require_isolated()
+        self.selected_v3()
+        children = []
+
+        def cpu_seconds():
+            usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return usage.ru_utime + usage.ru_stime
+
+        def launch(command, **kwargs):
+            started = time.monotonic()
+            if launch_delay:
+                time.sleep(launch_delay)
+            kwargs['stderr'] = subprocess.PIPE
+            child = _PeerProcess(command, **kwargs)
+            self.enterContext(child.stderr)
+            child.kill = Mock(wraps=child.kill)
+            child.wait = Mock(wraps=child.wait)
+            children.append((child, started))
+            return child
+
+        # Run the real verifier through its reply before the test-only tail.
+        with patch.object(managed, '_VERIFIER', managed._VERIFIER + suffix), \
+                patch('subprocess.Popen', launch):
+            cpu_before = cpu_seconds()
+            self.command(self.qualify)
+            (child, started), = children
+            elapsed = time.monotonic() - started
+            cpu = cpu_seconds() - cpu_before
+        self.assertEqual(child.returncode, expected)
+        self.assertEqual(child.stderr.read(256), b'ready')
+        self.assertTrue(child.stdin.closed and child.stdout.closed)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
+        self.assert_v3_unresolved()
+        return child, elapsed, cpu
+
+    def test_v3_wall_deadline_attempts_termination(self):
+        # Separate the owner's earlier deadline from the child's still
+        # armed alarm. Neither the clock nor the termination is simulated.
+        child, elapsed, _ = self.limited_verifier("""
+if not 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= 20:
+    os._exit(70)
+os.write(2, b'ready')
+signal.pause()
+""", -signal.SIGKILL, launch_delay=2)
+        child.kill.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=5)
+        # Launch follows the deadline calculation. Allow for scheduling
+        # around the check and for the bounded wait after the kill attempt.
+        self.assertTrue(19.9 <= elapsed < 26, elapsed)
+
+    def test_v3_cpu_limit_kills_verifier(self):
+        child, _, cpu = self.limited_verifier("""
+import time
+if resource.getrlimit(resource.RLIMIT_CPU) != (10, 10):
+    os._exit(70)
+os.write(2, b'ready')
+while time.process_time() < 11:
+    pass
+os._exit(70)
+""", -signal.SIGKILL)
+        child.kill.assert_not_called()
+        self.assertGreaterEqual(cpu, 9.5)
+
+    def test_v3_address_space_limit_refuses_mapping(self):
+        child, _, _ = self.limited_verifier("""
+import errno, mmap
+size = 256 << 20
+if resource.getrlimit(resource.RLIMIT_AS) != (size, size):
+    os._exit(70)
+os.write(2, b'ready')
+try:
+    mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=mmap.PROT_READ)
+except OSError as error:
+    if error.errno == errno.ENOMEM:
+        os._exit(72)
+os._exit(70)
+""", 72)
+        child.kill.assert_not_called()
+
+    def test_v3_waitpid_status_already_consumed(self):
+        from source_test_isolation import require_isolated
+        require_isolated()
+        self.selected_v3()
+        children, consumed, errors = [], [], []
+        waitpid = os.waitpid
+
+        def launch(command, **kwargs):
+            children.append(_PeerProcess(command, **kwargs))
+            return children[-1]
+
+        def competing_wait(pid, flags):
+            child, = children
+            self.assertEqual((pid, flags), (child.pid, os.WNOHANG))
+            result = waitpid(pid, flags)
+            if not result[0]:
+                return result
+            # The other waiter owns the real exit. Leave the exact reply
+            # unread and let the owner's syscall report genuine ECHILD.
+            child.returncode = os.waitstatus_to_exitcode(result[1])
+            consumed.append(child.returncode)
+            try:
+                return waitpid(pid, flags)
+            except ChildProcessError as error:
+                errors.append(error.errno)
+                raise
+
+        with patch('subprocess.Popen', launch), patch('os.waitpid', competing_wait):
+            self.command(self.qualify)
+        self.assertEqual((consumed, errors), ([0], [errno.ECHILD]))
+        child, = children
+        self.assertTrue(child.stdin.closed and child.stdout.closed)
+        self.assert_v3_unresolved()
 
 
 if __name__ == '__main__':

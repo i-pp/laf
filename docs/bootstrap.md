@@ -871,13 +871,34 @@ are read as data. The child independently reconstructs the source pin,
 both generation seals, selection history and anchored claim. Request and
 response are each limited to 4096 bytes. The verifier has a 256 MiB
 address-space limit, 10 CPU seconds and a 20-second wall deadline.
-On timeout the parent attempts termination and waits up to five more seconds.
+The parent starts its deadline before launch. On timeout it attempts
+termination and waits up to five more seconds. This bounds monitoring
+and the final wait. The OS may delay termination.
 
-Only an exact reply, a successful exit collected by `waitpid`, closed pipes
-and fresh verification permit appending `N.terminal.json` in the control
+The parent collects the exit status with `os.waitpid` and decodes it with
+`os.waitstatus_to_exitcode`. Only an exact reply, a successful exit, closed
+pipes and fresh verification permit appending `N.terminal.json` in the control
 directory and then D. The external receipt includes the terminal file pin.
 All earlier files remain. Even after every descriptor closes, an incomplete
 claim fences both qualification and the next selection. On ambiguity or
 loss of acknowledgement, stop. There is no caller-supplied completion,
 pin recovery, automatic retry, repair or rollback. This protocol does not
 establish power-loss recovery or runtime ownership beyond this fixed child.
+
+The isolated managed suite expects 66 tests under the existing 600-second
+runner limit. Five new cases use disposable journals. One exits a separate
+owner while the unchanged child waits on a fixture input pipe. A Linux
+pidfd tracks the child. Independent shared and exclusive lock attempts
+must fail until input closes and the child exits.
+
+Three cases add test code after the verifier writes its reply. A two-second
+launch delay lets the parent's deadline precede the child's alarm. This
+fixture expects a kill attempt, a five-second wait budget and `SIGKILL`.
+The single CPU-bound child must reach `SIGKILL` near 10 CPU seconds without
+a parent kill. A 256 MiB anonymous mapping under `RLIMIT_AS` must fail with
+`ENOMEM` (fixture exit 72, no pages touched). The fifth case collects a
+clean exit first so the owner's `waitpid` gets `ECHILD`.
+
+Each case requires both claims, no terminal in either directory and a free
+lock after exit. Fresh inspection, replay and successor commands must
+refuse without changing the fixture.
