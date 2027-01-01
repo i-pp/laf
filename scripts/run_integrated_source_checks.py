@@ -36,6 +36,8 @@
 # Modified 2027-01-02: require fifteen disposable claim and restart regressions.
 # Modified 2027-01-02: require twelve product owner transaction regressions.
 # Modified 2027-01-02: require two more owner interruption regressions.
+# Modified 2027-01-02: require seven v3 metadata qualification regressions.
+# Modified 2027-01-02: require five more v3 process and limit regressions.
 
 """Strict supplemental source checks with independent result/inventory refusal guards."""
 import json,sys,unittest
@@ -67,7 +69,7 @@ def main():
   codex_selection=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_codex_selection_boundary','test_codex_catalog_effort']),134,runner)
   bootstrap=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_bootstrap'),40,runner)
   bindings=run_checked(unittest.defaultTestLoader.loadTestsFromNames(['test_bootstrap_bindings','test_native_recovery']),81,runner)
-  managed=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_managed_generation'),54,runner)
+  managed=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_managed_generation'),66,runner)
   first_roundtrip=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_first_roundtrip'),5,runner)
   isolation=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_source_test_isolation'),23,runner)
   history=run_checked(unittest.defaultTestLoader.loadTestsFromName('test_provider_history_feedback'),37,runner)
