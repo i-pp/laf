@@ -26,6 +26,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-12-24: document opt-in cold native device recovery. -->
 <!-- Modified 2026-12-24: describe the retained pipeline pool generation requirement. -->
 <!-- Modified 2026-12-25: lead with explicit GPU+CPU staging and offline diagnostics. -->
+<!-- Modified 2027-01-02: delimit the offline shared-lease stdio witness. -->
 
 # Prepare a new private LAF runtime
 
@@ -713,9 +714,22 @@ legacy installation; arbitrary modified copies, mount aliases and independent
 legacy executables are outside this supported contract. In particular, unmanaged
 e9b101e has no such fence. Leave old prefixes untouched.
 
-The shared-lease test pauses a preflight worker during a bounded drain.
-Managed execution is disabled because a timed-out frontend drain can leave
-work running, and ownership through daemon children, standalone exec and
-provider cleanup has not been established. No switching, crash reconciliation,
-rollback, legacy adoption, or transfer of settled or unsettled history is
-supported. This inspection does not qualify production handoff.
+The offline tests also hold a shared lock across preflight and a real
+`StdioTransport` session with a fixed pipe client and an in-memory adapter.
+The client checks discovery and makes a synthetic status request. Only the
+test process creates these endpoints. A separate child inherits the same open
+file description to verify exclusion after the parent closes its copy.
+The tests use independent nonblocking exclusive opens to check contention.
+
+A drain timeout can return status 1 while a worker is still active. The
+witness retains its lock until the workers join, the client is reaped and
+adapter cleanup is confirmed. A lost reply gives no permission to replay.
+These observations cover only the known fixture resources while the test
+process lives. File locks alone cannot preserve uncertainty across a crash.
+
+Managed execution remains disabled. Production handoff would require a
+durable claim for unresolved work, a reconciliation protocol, and a versioned
+contract separating mutable state from the exact fresh generation pin.
+Ownership across daemon children, standalone exec and provider cleanup remains
+unverified. No switching, rollback, legacy adoption or history transfer is
+supported.

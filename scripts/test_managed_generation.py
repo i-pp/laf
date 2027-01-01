@@ -19,9 +19,10 @@
 # All terms and conditions of KOL-v1 apply. See the accompanying LICENSE file for the complete license text.
 
 # Added 2027-01-01: offline managed prefix and real entry refusal regressions.
+# Modified 2027-01-02: bounded test-only stdio and shared lease witnesses.
 """Owner files are disposable. Only the test peer supplies selector evidence."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import fcntl
 import hashlib
 import io
@@ -29,6 +30,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import select
+import subprocess
+from subprocess import Popen as _PeerProcess
 import sys
 import tempfile
 import threading
@@ -39,7 +43,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / d) for d in ('runtime/integration', 'runtime/private_codex/src',
                                         'runtime/public_laf/mcp/src')]
 import laf_managed as managed
-from laf_shared_tools import DrainGate
+from laf_shared_tools import CompositeSharedTools, DrainGate
+from laf_stdio_transport import StdioTransport
+from legacy_tool_adapter import PROTOCOL, SERVER_INFO, tool_definitions
 
 
 def packed(value):
@@ -60,7 +66,7 @@ def create(path, raw):
         os.fsync(stream.fileno())
 
 
-class Managed(unittest.TestCase):
+class OwnerFixture(unittest.TestCase):
     def setUp(self):
         for name in ('subprocess.Popen', 'os.execve', 'os.execvpe', 'socket.socket.bind',
                      'socket.socket.connect', 'sqlite3.connect'):
@@ -90,6 +96,8 @@ class Managed(unittest.TestCase):
         self.assertEqual(result, dict(status='blocked', execution_ready=False, selector_verified=verified,
             code='MANAGED_EXECUTION_DISABLED' if verified else 'MANAGED_EVIDENCE_UNVERIFIED'))
 
+
+class Managed(OwnerFixture):
     def test_new_only_source_and_owner(self):
         self.assertFalse(self.selector.exists() or self.receipt.exists())
         self.assertFalse((self.first / 'runtime/public_laf').exists())
@@ -515,6 +523,354 @@ class Managed(unittest.TestCase):
                              '270c85ca73d9408a3e3901ed87b5ce879c6c8b1a7674b8b6badda18d4b05677b')
         finally:
             self.assertTrue(adapter.close(timeout=0))
+
+
+# A fixed local client. No command, path, environment or Python source from a
+# request. The alarm bounds even a stalled handshake or an unexpected open pipe.
+_PEER = r"""
+import hashlib, json, os, signal, sys
+signal.alarm(20)
+mode = sys.argv[1]
+if mode == 'inherit':
+    fd = int(sys.argv[2])
+    os.write(1, str(os.fstat(fd).st_ino).encode() + b'\n')
+    if os.read(0, 1) != b'x':
+        sys.exit(2)
+    os.close(fd)
+    sys.exit(0)
+
+def frame(method, tag, **params):
+    request = dict(jsonrpc='2.0', method=method, params=params)
+    if tag:
+        request['id'] = mode + '-' + tag
+    return json.dumps(request).encode() + b'\n'
+
+def receive():
+    raw = sys.stdin.buffer.readline(65537)
+    if not raw.endswith(b'\n') or len(raw) > 65536:
+        sys.exit(3)
+    return json.loads(raw)
+
+os.write(1, frame('initialize', 'init', protocolVersion='2025-11-25', capabilities={},
+                  clientInfo=dict(name='fixture', version='1')))
+hello = receive()
+os.write(1, frame('notifications/initialized', None) + frame('tools/list', 'list'))
+listing = receive()
+tools = listing['result']['tools']
+digest = hashlib.sha256(json.dumps(tools, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+listing['result'] = [len(tools), digest]
+name = 'unavailable' if mode == 'denied' else 'laf_router_status'
+call = frame('tools/call', 'call', name=name, arguments={})
+if mode == 'lost':
+    os.close(0)
+# A single small atomic write keeps both copies in the same admission batch.
+os.write(1, call * (2 if mode == 'duplicate' else 1))
+if mode != 'late':
+    os.close(1)
+replies = [] if mode in ('lost', 'late') else [receive()]
+if mode == 'duplicate':
+    replies.append(receive())
+if mode != 'lost' and sys.stdin.buffer.read(1):
+    sys.exit(4)
+os.write(2, json.dumps([hello, listing, replies]).encode())
+"""
+
+
+def start_peer(parent, mode, lock=None):
+    if mode not in ('success', 'denied', 'duplicate', 'lost', 'late', 'cleanup', 'inherit'):
+        raise ValueError('Unknown fixture')
+    inherited = (lock,) if mode == 'inherit' else ()
+    # Only this fixed peer uses the original constructor. The ordinary Popen
+    # guard stays installed throughout preparation, validation and dispatch.
+    return _PeerProcess([sys.executable, '-I', '-S', '-B', '-c', _PEER, mode, *map(str, inherited)],
+                        cwd=parent, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, pass_fds=inherited, close_fds=True)
+
+
+def reap_peer(child):
+    if child.poll() is None:
+        child.kill()
+        child.wait(timeout=5)
+    for stream in (child.stdin, child.stdout, child.stderr):
+        stream.close()
+
+
+class MemoryAdapter:
+    """Only a synthetic status observation can reach the in-memory resource."""
+    def __init__(self, mode):
+        self.mode = mode
+        self.stop = threading.Event()
+        self.release = threading.Event()
+        self.entered = threading.Event()
+        self.calls = []
+        self.finished = []
+        self.initialized = self.ready = False
+        self.audit = io.BytesIO()
+        self.tools = tool_definitions(chat_mailbox=True, codex_pipeline=True, experiments=True)
+        # Use the existing descriptor composition only. No backend or runtime.
+        self.catalog = CompositeSharedTools(self, self, server_info=SERVER_INFO)
+        self.router_names = self.catalog.router_names
+        self.closed = False
+        self.fail_close = mode == 'cleanup'
+
+    def call_tool(self, *args):
+        raise AssertionError('No legacy dispatch')
+
+    def call(self, *args):
+        raise AssertionError('No Router dispatch')
+
+    @staticmethod
+    def error(identifier, code, text):
+        return dict(jsonrpc='2.0', id=identifier, error=dict(code=code, message=text))
+
+    def handle(self, message):
+        method = message['method']
+        identifier = message.get('id')
+        if method == 'initialize' and not self.initialized:
+            self.initialized = True
+            result = dict(protocolVersion=PROTOCOL, capabilities={'tools': {}}, serverInfo=SERVER_INFO)
+        elif method == 'notifications/initialized' and self.initialized:
+            self.ready = True
+            return None
+        elif self.ready and method == 'tools/list':
+            result = dict(tools=self.catalog.tools)
+        elif (self.ready and method == 'tools/call' and
+              message['params'] == dict(name='laf_router_status', arguments={})):
+            self.calls.append(identifier)
+            self.entered.set()
+            if self.mode == 'late':
+                # Start the real drain only after this Router worker is active.
+                self.stop.set()
+                if not self.release.wait(15):
+                    raise TimeoutError('Fixture release missing')
+            self.audit.write(b'observed')
+            self.finished.append(identifier)
+            result = dict(content=[dict(type='text', text='synthetic')])
+        else:
+            return self.error(identifier, -32602, 'Fixture denied')
+        return dict(jsonrpc='2.0', id=identifier, result=result)
+
+    def close(self, timeout):
+        if not self.catalog.close(timeout=timeout):
+            return False
+        if self.fail_close:
+            # Even a closed audit stream does not prove complete cleanup.
+            raise OSError('Synthetic cleanup failure')
+        self.closed = True
+        return True
+
+
+class ManagedStdio(OwnerFixture):
+    def exclusive(self, *, blocked):
+        # A fresh open, never a dup or conversion of the shared description.
+        with self.lock.open('rb') as other:
+            if blocked:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def acquire(self, proof, prefix):
+        # Keep a separate, continuously held SH across the real preflight's
+        # nested SH and the fixture. Check the held FD against the path again
+        # after preflight and before constructing either endpoint.
+        with ExitStack() as stack:
+            directory = managed.boot.protected_directory(self.owner)
+            stack.callback(os.close, directory)
+            fd = managed.existing_lock(stack, directory, managed.LOCK, shared=True)
+            def check_held():
+                if prefix.parent != self.owner or managed._owner_pin(self.owner, directory, fd) != self.owner_pin:
+                    raise ValueError('Fixture owner changed')
+
+            check_held()
+            result = managed.preflight(prefix, receipt_pin=proof)
+            if result != dict(status='blocked', execution_ready=False, selector_verified=True,
+                              code='MANAGED_EXECUTION_DISABLED'):
+                raise ValueError('Unverified fixture')
+            check_held()
+            stack.callback(check_held)
+            return stack.pop_all(), fd
+
+    def witness(self, proof, mode, prefix=None):
+        lease, _ = self.acquire(proof, prefix or self.first)
+        adapter = child = transport = None
+
+        def settle():
+            # Neither status, EOF, a signal nor the close report alone suffices.
+            if transport is not None and not transport.join_workers(0):
+                return False
+            if child is not None and child.returncode is None:
+                return False
+            if adapter is not None and not (adapter.closed and adapter.audit.closed):
+                return False
+            lease.close()
+            return True
+
+        try:
+            self.exclusive(blocked=True)
+            adapter = MemoryAdapter(mode)
+            child = start_peer(self.parent, mode)
+            transport = StdioTransport(adapter, child.stdout.fileno(), child.stdin.fileno(),
+                                       stop_event=adapter.stop, drain_timeout=.1 if mode == 'late' else 5)
+            status = transport.run()
+            self.assertEqual(status, int(mode in ('late', 'lost', 'duplicate', 'cleanup')))
+            report = transport.report
+            self.assertEqual(report['output_failed'], mode == 'lost')
+            self.assertEqual(report['handles_retained'], mode in ('late', 'cleanup'))
+            self.assertEqual(report['closed'], mode not in ('late', 'cleanup'))
+            self.assertEqual(report['admitted'], 4)
+            self.assertEqual(report['dispatch_start_failures'], 0)
+            if mode == 'late':
+                self.assertTrue(adapter.entered.is_set())
+                self.assertFalse(transport.join_workers(0))
+                self.assertEqual(report['completed'], 3)
+                self.assertEqual(adapter.finished, [])
+            else:
+                self.assertTrue(transport.join_workers(5))
+            if mode != 'lost':
+                self.assertIsNone(child.poll())  # still waiting for output EOF
+            self.assertFalse(settle())
+            self.exclusive(blocked=True)
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=5), 0)
+            hello, listing, replies = json.loads(child.stderr.read(4096))
+            child.stdout.close()
+            child.stderr.close()
+            self.assertEqual(hello, dict(jsonrpc='2.0', id=mode + '-init',
+                result=dict(protocolVersion=PROTOCOL, capabilities={'tools': {}}, serverInfo=SERVER_INFO)))
+            self.assertEqual(listing, dict(jsonrpc='2.0', id=mode + '-list',
+                result=[29, '270c85ca73d9408a3e3901ed87b5ce879c6c8b1a7674b8b6badda18d4b05677b']))
+            identifier = mode + '-call'
+            if mode == 'late':
+                self.assertFalse(settle())
+                self.exclusive(blocked=True)
+                adapter.release.set()
+                self.assertTrue(transport.join_workers(5))
+            if mode in ('late', 'cleanup'):
+                self.assertEqual(adapter.audit.closed, mode == 'cleanup')
+                self.assertFalse(adapter.closed)
+                self.assertFalse(settle())
+                self.exclusive(blocked=True)
+                # Explicitly resolve only the disposable in-memory resource.
+                adapter.fail_close = False
+                self.assertTrue(adapter.close(timeout=1))
+            self.assertEqual(report['completed'], 4)
+            expected = [] if mode == 'denied' else [identifier]
+            self.assertEqual(adapter.calls, expected)
+            self.assertEqual(adapter.finished, expected)
+            if mode == 'denied':
+                self.assertEqual(replies, [adapter.error(identifier, -32602, 'Fixture denied')])
+            elif mode in ('lost', 'late'):
+                self.assertEqual(replies, [])
+            else:
+                expected = [dict(jsonrpc='2.0', id=identifier,
+                                 result=dict(content=[dict(type='text', text='synthetic')]))]
+                if mode == 'duplicate':
+                    expected.append(adapter.error(None, -32600, 'Duplicate in-flight request identifier'))
+                self.assertCountEqual(replies, expected)
+            self.assertTrue(settle())
+            self.exclusive(blocked=False)
+        finally:
+            if adapter is not None:
+                adapter.release.set()
+            if child is not None:
+                reap_peer(child)
+            if transport is None or transport.join_workers(5):
+                if adapter is not None and not adapter.closed:
+                    adapter.fail_close = False
+                    adapter.close(timeout=1)
+                settle()
+        self.check(proof, True)
+
+    def test_correlated_stdio_and_reaped_peer(self):
+        self.witness(self.peer(), 'success')
+
+    def test_active_worker_outlives_drain(self):
+        self.witness(self.peer(), 'late')
+
+    def test_lost_output_no_replay(self):
+        self.witness(self.peer(), 'lost')
+
+    def test_cleanup_failure_retains_lease(self):
+        self.witness(self.peer(), 'cleanup')
+
+    def test_denied_and_duplicate_admission(self):
+        proof = self.peer()
+        for mode in ('denied', 'duplicate'):
+            with self.subTest(mode=mode):
+                self.witness(proof, mode)
+
+    def test_invalid_pins_before_endpoints(self):
+        other = managed.prepare(self.second, owner_pin=self.owner_pin)['evidence']
+        with patch(__name__ + '.MemoryAdapter') as adapter, patch(__name__ + '.start_peer') as spawn:
+            for options in (dict(phase='PREPARED'), dict(phase='RETIRED'), dict(evidence=other),
+                            dict(evidence=dict(self.evidence, owner_pin='0' * 64)),
+                            dict(evidence=dict(self.evidence, generation_pin='0' * 64))):
+                proof = self.peer(**options)
+                with self.subTest(options=options), self.assertRaises(ValueError):
+                    self.witness(proof, 'success')
+                self.selector.unlink()
+                self.receipt.unlink()
+            proof = self.peer()
+            for bad in (None, '0' * 64):
+                with self.assertRaises(ValueError):
+                    self.witness(bad, 'success')
+            with self.assertRaises(ValueError):
+                self.witness(proof, 'success', self.second)
+            with self.lock.open('rb') as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    self.witness(proof, 'success')
+            replacement = self.parent / 'new-receipt'
+            create(replacement, self.receipt.read_bytes())
+            replacement.replace(self.receipt)
+            with self.assertRaises(ValueError):
+                self.witness(proof, 'success')
+            self.receipt.unlink()
+            with self.assertRaises(ValueError):
+                self.witness(proof, 'success')
+            adapter.assert_not_called()
+            spawn.assert_not_called()
+        self.exclusive(blocked=False)
+
+    def test_lock_replaced_after_validation_before_endpoints(self):
+        proof = self.peer()
+        original = managed.preflight
+
+        def replace(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.assertTrue(result['selector_verified'])
+            self.exclusive(blocked=True)
+            self.lock.rename(self.parent / 'old')
+            create(self.lock, b'')
+            return result
+
+        with patch.object(managed, 'preflight', replace), patch(__name__ + '.MemoryAdapter') as adapter, \
+                patch(__name__ + '.start_peer') as spawn:
+            with self.assertRaises(ValueError):
+                self.witness(proof, 'success')
+            adapter.assert_not_called()
+            spawn.assert_not_called()
+        self.check(proof)
+
+    def test_inherited_description_alone_blocks_exclusive(self):
+        lease, fd = self.acquire(self.peer(), self.first)
+        child = None
+        try:
+            child = start_peer(self.parent, 'inherit', fd)
+            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+            self.assertEqual(int(os.read(child.stdout.fileno(), 64)), self.lock.stat().st_ino)
+            self.exclusive(blocked=True)
+            lease.close()  # close only, never unlock the shared description
+            self.exclusive(blocked=True)
+            child.stdin.write(b'x')
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=5), 0)
+            self.exclusive(blocked=False)
+        finally:
+            if child is not None:
+                reap_peer(child)
+            lease.close()
 
 
 if __name__ == '__main__':
