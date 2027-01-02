@@ -25,6 +25,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 <!-- Modified 2026-12-31: separate December observations and outstanding release gates from the original handoff. -->
 <!-- Modified 2027-01-02: record independently isolated model-management source and fixture results. -->
 <!-- Modified 2027-01-02: distinguish historical and later qualification commits and CI scope. -->
+<!-- Modified 2027-01-02: clarify the #60 transition gap and propose source and state ownership. -->
 
 # LAF 0.1.0 release acceptance for issue #61
 
@@ -244,17 +245,43 @@ in-place metadata refresh for this App only. OpenAI documents a
 The workspace control requires permission and a working connection. Do not
 assume other private plugins have this control or publish a plugin to get it.
 
-The next step is to test a reviewed candidate with a catalog or runtime
-change through the same owner-approved route on the same App. Start with
-read-only catalog checks in fresh sessions before any writes or runtime
-update. As gate 3 requires, sample records before the update. Afterward,
-verify all 29 exact tool contracts in fresh ChatGPT and Codex sessions
-and read back the sample using the original IDs. Confirm that settings
-and installed models remain unchanged without downloading weights again.
-A second refresh of unchanged metadata cannot establish a state-preserving
-update. Check Router readiness independently before running Router jobs.
-Issue #61 still requires all integrated checks on the same candidate and
-binding.
+### Proposed source and state ownership for #60
+
+**The state-preserving runtime transition is unimplemented.** The next
+step is design review. Neither implementation nor activation is approved.
+Managed v1-v3 remain deny-only. Existing schema1/2 behavior, direct-entry
+refusals, normal operating rules and issue acceptance criteria are unchanged.
+A new versioned contract would separate three roles.
+
+- **Immutable source.** The old and new generations would use distinct,
+  independently reviewed source versions. Qualifying or pinning a
+  candidate would authorize neither execution nor a switch.
+- **Stable owner state.** The owner would retain receipts, history,
+  settings and installed models independently of either source version.
+- **Controlled lifecycle.** A separate, explicitly authorized lifecycle
+  would require confirmed settlement of admitted frontend and backend work
+  and release of the resources owned by that lifecycle before a switch.
+  Unknown completion would block a switch even after a process or lock
+  disappears. No outcome would be inferred from an unacknowledged record,
+  and no automatic replay would occur.
+
+The proposed first scope would retain the existing backend and its owner
+state, not replace services or adopt existing data implicitly. Source and
+state compatibility, the authority contract and actual lifecycle would
+need independent review before implementation. A metadata refresh alone
+cannot satisfy gate 3.
+
+Later acceptance must start with read-only catalog checks in fresh sessions
+and a pre-update sample before any writes or runtime update. After a
+separately approved change, verify all 29 exact tool contracts in fresh
+ChatGPT and Codex sessions on the same App and connection, read back the
+sample using the original IDs, and confirm that settings and installed
+models are unchanged without another download.
+
+Integrated acceptance on one candidate and binding (#61) remains open.
+Router readiness still requires independent verification. ChatGPT and
+Codex must each complete and read back a Router job on the same GPU+CPU
+profile (#44).
 
 ### Focused offline selection
 
