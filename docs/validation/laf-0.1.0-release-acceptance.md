@@ -24,6 +24,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 
 <!-- Modified 2026-12-31: separate December observations and outstanding release gates from the original handoff. -->
 <!-- Modified 2027-01-02: record independently isolated model-management source and fixture results. -->
+<!-- Modified 2027-01-02: distinguish historical and later qualification commits and CI scope. -->
 
 # LAF 0.1.0 release acceptance for issue #61
 
@@ -80,23 +81,31 @@ has one recorded candidate (SmolLM2 135M Q4_K_M, explicitly CPU smoke only);
 it does not promote a new or changed tag from a current metadata response.
 See the [model-management guide](../laf-model-management.md).
 
-On development source `07f5f71fed55aa6d7366807a1b4df68d7c3292a4`,
-the complete root and bundled Python regression suites both passed all 638
+**Historical local qualification:** on development source
+`07f5f71fed55aa6d7366807a1b4df68d7c3292a4`, the complete root and bundled
+Python regression suites both passed all 638
 tests with Python 3.14.4, no failure, error, skip or unexecuted test. The
 tests ran with the repository-supported private filesystem/network isolation
 and the guard reported zero unexpected operations. In each suite, 73
 model-management, 14 model-setup and 41 local client model-catalog tests
 passed. The root and bundled model-management/setup source blobs match.
 [CI 53197391791](https://github.com/i-pp/laf/actions/runs/53197391791)
-covered the reviewed predecessor's byte-identical development content;
-this does not assert a new post-merge CI run.
+covered the reviewed predecessor's byte-identical development content
+(`b7f5c5390403b3fc2676ceb2b1995721e8dbbaff`) with the root suite, not the
+separate local bundle run. This does not assert new post-merge CI.
 
-This documentation increment also adds one regression per edition: a
+**Later local qualification:** candidate
+`24c48863ab3c0847e363990548eda2ede48a52bd` adds one regression per edition: a
 matching pinned manifest alongside a different current model-card revision
 must preserve the historical reviewed card revision, runtime evidence and
 review link. It does not imply that the newer card has been reviewed.
-With this test, both isolated suites passed 639/639, including all 15
-model-setup tests. It performs synthetic metadata reads only.
+On that candidate, both local isolated suites passed 639/639, including
+all 15 model-setup tests. The new test performs synthetic metadata reads
+only. [CI 53218108244](https://github.com/i-pp/laf/actions/runs/53218108244)
+independently passed the root suite (639/639) at the same candidate, not the
+separate local bundle suite. These identities describe completed runs on
+the cited commits, not a run retroactively attributed to this later
+documentation correction.
 
 | #43 contract | Source/fixture evidence |
 | --- | --- |
@@ -113,7 +122,10 @@ reference configuration (#44), runtime transition (#60) or integrated
 release acceptance (#61). The issue's fixture requirements have evidence;
 the separate reference acceptance remains unverified.
 
-Reproduction from that exact source, using the documented isolated runner:
+To reproduce the historical 638-test result, check out the first cited
+source (07f5f71); for the later 639-test result, check out the second
+(24c48863). From the respective checkout, use the documented isolated
+runner:
 
     python3 -B scripts/source_test_isolation.py --suite root -- --suite full
     python3 -B scripts/source_test_isolation.py --suite bundle -- --suite full
