@@ -283,6 +283,166 @@ Router readiness still requires independent verification. ChatGPT and
 Codex must each complete and read back a Router job on the same GPU+CPU
 profile (#44).
 
+### Proposed frontend-only transition contract for #60
+
+This is a single design proposal for independent review, not an accepted
+specification or an execution authorization. The existing deny-only managed
+v1-v3 profiles, schema1/2 operation and direct-entry refusals remain unchanged.
+The first prospective scope is two distinct reviewed frontend releases in a
+new disposable owner namespace, using the same supported backend instances.
+No existing installation, model store, account, service or shared provider
+is adopted, migrated, replaced or stopped by this proposal.
+
+#### Authority and identity
+
+The legitimate local installation owner would explicitly authorize a bounded
+transition using a trusted owner lifecycle component independent of both
+candidate frontends. That component would hold the owner authorization and
+its independently acknowledged transaction evidence in owner-controlled state
+outside either candidate. A candidate could not issue, amend or acknowledge
+its own permission. Qualification, a successful verifier, an existing App,
+a matching UID or the presence of a selector would not confer permission.
+The independently reviewed authority implementation would bind the exact
+operation, owner namespace, prior and replacement source identities, supported
+state/binding compatibility, unchanged backend instance identities, validity
+and revocation. Missing, expired, withdrawn or uncertain authority would deny
+admission and transition. Withdrawal during an admitted lifecycle would stop
+new admission and require reconciliation; it would not imply completion or
+authorize killing a provider. There is no issuer implementation yet.
+
+Source identity would be independently reviewed for each distinct release
+and include the complete executable source and dependency closure, not just
+private integration files: the frontend, launcher, public Router adapter and
+bundled implementation, and the actual supported interpreter, SDK, native
+executable and dependencies used. Verify the reviewed closure before importing
+or initializing candidate code. Compatibility is an explicit pairwise review
+of two exact source closures using the same versioned owner state and backend
+contracts, not assumed from a shared version string or matching catalog.
+The current same-source managed selection pins cannot establish this property.
+
+The stable owner namespace would be initialized once by the legitimate owner
+through a separately reviewed mechanism. Its identity and ownership would be
+held independently of code, with the same receipt, history, mailbox, task,
+settings, workspace and model references and client connection. State belongs
+to that owner, not to a frontend generation. A source update would not copy,
+rebind or implicitly adopt it. Backend identity would include independent
+current evidence of an unchanged instance lifetime and actual binding, not
+only a matching socket or peer identity. Any unavailable or changed instance
+would block transition. Backend replacement and recovery of provider results
+across restarts are explicitly outside the first scope.
+
+#### Admission, settlement and transition ordering
+
+The proposed lifecycle requires one trusted coordinator to control admission
+for every frontend participant of that owner namespace. All participants and
+admitted work must be covered by the same owner contract, including stdio/HTTP
+frontends, native workers and any separately owned backend work. A backend
+would supply independently observable current identity and settlement evidence
+for that namespace; it need not stop. A source switch would require an
+acknowledged closed-admission boundary maintained through publication and
+successor admission. The owner must be able to enumerate all outstanding
+work at that boundary, reconcile each against original IDs, and prove all
+owned frontend workers, children and handles have settled. A separate
+uncoordinated entrance or unprovable backend activity would refuse transition;
+never assume that a single frontend drain closes all admission. Shared
+providers which cannot satisfy this contract remain outside the first scope.
+
+The required conceptual ordering is:
+
+1. Independently validate complete source closures, owner authority, the
+   stable namespace and current backend binding before any mutable execution
+   state is opened. Qualification remains distinct from authorization.
+2. Durably record a bounded, owner-authorized operation and obtain independent
+   acknowledgment of that record before admitting any work. Distinguish each
+   work claim and its acknowledgment from its later terminal observation.
+3. For a transition, stop new namespace admission and independently acknowledge
+   that closure. No successor is eligible while any admitted claim is unknown
+   or unsettled. Enumerate prior claims and obtain their authoritative
+   settlement and resource closure evidence; retain original receipt IDs.
+4. Recheck authority, unchanged namespace/backend identities, source closure
+   and the closed-admission boundary. Record the settled transition decision
+   durably, independently acknowledge it, and only then commit the replacement
+   selection. Keep admission closed until the exact committed selection and
+   its evidence have been independently acknowledged and reopened/verified.
+5. A successor would be eligible only under the separately authorized new
+   lifecycle contract and after fresh validation of that exact acknowledged
+   selection. It would not inherit permission from candidate qualification.
+
+The record types (authority, operation/work claim, acknowledgment, terminal
+observation, settlement, committed selection) have different meanings.
+All incomplete, contradictory or unacknowledged transitions fail closed.
+A visible final record after process loss, released lock, cancellation
+acknowledgment or a timeout is not proof of completion or settlement. No
+automatic replay, retry, rollback, record reconstruction or inferred terminal
+outcome is permitted. Reconciliation would require a separately verified
+owner decision using original evidence; it could not infer unknown evidence
+or grant execution merely to resolve uncertainty. The existing selector and
+metadata-verification worker are not this coordinator. No new admission
+boundary or settlement coordinator is implemented.
+
+#### Receipt preservation and compatibility
+
+The current Router v1 adapter receipt preserves attempt and job identity,
+endpoint, model and outcome; its fresh read authenticates the matching
+endpoint and checks the original job/model/status. The read can durably
+update the receipt's observation status. Its endpoint key is an observation
+of socket/directory and peer identity, not durable backend lifetime
+attestation. The inference Controller currently stores jobs in memory and
+can prune completed jobs on later submission once their age **since creation**
+exceeds 600 seconds. This is not a guaranteed post-completion retention period;
+a backend restart can lose volatile results earlier. Source review references:
+[adapter receipt](../../mcp/src/laf_mcp/receipts.py),
+[adapter read](../../mcp/src/laf_mcp/application.py),
+[endpoint binding](../../mcp/src/laf_mcp/router.py), and
+[inference Controller](../../inference/laf_service/core.py).
+
+Preservation means retaining original attempt/job/receipt IDs, owner binding,
+recorded history and request identity, not forbidding legitimate monotonic
+status observations of the same job. Fresh readback uses the original IDs,
+verifies current backend instance, endpoint and model/status/result, and must
+occur within the still-observable lifetime of the original result. Acceptance
+would sample recently completed owned jobs before the transition and read the
+same IDs afterward before expiry, with no new submission; unavailable/stale or
+mismatched observations fail that fresh-read gate. No fixed retention duration
+is assumed. Historical terminal observations remain historical facts, not proof
+of current physical stop; expired results cannot become proof of no execution.
+An unresolved claim without authoritative settlement blocks the transition.
+Long-term backend result persistence is a separate future contract.
+
+| Compatibility decision | Proposed first scope |
+| --- | --- |
+| Existing unmanaged schema1/2 | Existing behavior and state untouched; no implicit adoption. |
+| Existing managed v1-v3 | Remain refused for execution, even if qualification succeeds. |
+| Proposed owner state | One fresh, independently reviewed versioned namespace; two distinct source closures explicitly compatible with it. No migration, downgrade or unknown version. |
+| Backend and dependency binding | Same supported backend instance and reviewed dependencies across the transition; changed, unproven or incompatible binding refuses. |
+| Receipts and histories | Original identities and recorded history retained; only verified monotonic observation changes permitted. Unknown outcome stays unknown, no resend. |
+
+#### Implementation and acceptance prerequisites
+
+Independent review must approve the authority issuer/custody and complete
+source validation boundary, the actual admission/settlement boundary across
+participants, original receipt/instance continuity, compatibility and durable
+claim/acknowledgment ordering before any implementation. The owner must then
+separately decide whether to implement this bounded new lifecycle; a review of
+this document is not that decision. There is no implementation-ready claim.
+In particular, the current stdio worker join returns an observation whose
+result is discarded by the ordinary lifecycle; adding a status field without
+an approved owner consumer is not a settlement solution. The existing
+[operator tunnel-only transition](../frontend-only-transition.md) is not proof
+of managed lifecycle settlement, and its readiness leaves actual client
+acceptance pending.
+
+Future review and disposable acceptance must demonstrate that concurrent
+admission during closure, process loss, stale/missing independent
+acknowledgments, incomplete worker/backend settlement, backend instance loss,
+expired current result, revoked authority and incompatible source/state each
+refuse successor admission without replaying work or fabricating/rewriting
+original IDs. A positive path requires a separately approved legitimate new
+contract, not conversion of current v1-v3 qualification into execution.
+Actual integrated client/backend acceptance remains separate as above (#43,
+#44, #60, #61), and changes to active service, access, models or release remain
+separately authorized. These are prospective requirements, not completed tests.
+
 ### Focused offline selection
 
 Run these existing `unittest` methods from a private scratch HOME with
