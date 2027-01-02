@@ -23,6 +23,8 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 -->
 
 <!-- Modified 2026-12-31: separate December observations and outstanding release gates from the original handoff. -->
+<!-- Modified 2027-01-02: record independently isolated model-management source and fixture results. -->
+<!-- Modified 2027-01-02: distinguish historical and later qualification commits and CI scope. -->
 
 # LAF 0.1.0 release acceptance for issue #61
 
@@ -59,8 +61,9 @@ verified different parts of the release procedure.
   transport from both ChatGPT and Codex. It does not establish operation
   on the current candidate, a shared GPU+CPU profile or model quality.
 
-Model registration is partial (#43). Both clients still need to complete
-and read back Router jobs on the same GPU+CPU profile (#44, #61). The
+Model registration is partial in the reference setup (#43); the later
+source and fixture qualification is recorded below. Both clients still need
+to complete and read back Router jobs on the same GPU+CPU profile (#44, #61). The
 managed update that preserves state remains unverified (#60). Release
 acceptance requires the integrated checks on one candidate and binding
 (#61).
@@ -68,6 +71,64 @@ acceptance requires the integrated checks on one candidate and binding
 [Issue #80](https://github.com/i-pp/laf/issues/80) defers NPU integration
 to 0.2.0. NPU remains optional for 0.1.0. Preserve existing disabled
 settings such as `"npu_enabled": false`.
+
+### Model-management source qualification (issue #43, 2027-01-02)
+
+The existing model-management CLI keeps discoverable upstream repositories,
+reviewed artifacts, recorded owner-local asset identities, current engine
+inventory, and Router-advertised IDs separate. The reviewed artifact catalog
+has one recorded candidate (SmolLM2 135M Q4_K_M, explicitly CPU smoke only);
+it does not promote a new or changed tag from a current metadata response.
+See the [model-management guide](../laf-model-management.md).
+
+**Historical local qualification:** on development source
+`07f5f71fed55aa6d7366807a1b4df68d7c3292a4`, the complete root and bundled
+Python regression suites both passed all 638
+tests with Python 3.14.4, no failure, error, skip or unexecuted test. The
+tests ran with the repository-supported private filesystem/network isolation
+and the guard reported zero unexpected operations. In each suite, 73
+model-management, 14 model-setup and 41 local client model-catalog tests
+passed. The root and bundled model-management/setup source blobs match.
+[CI 53197391791](https://github.com/i-pp/laf/actions/runs/53197391791)
+covered the reviewed predecessor's byte-identical development content
+(`b7f5c5390403b3fc2676ceb2b1995721e8dbbaff`) with the root suite, not the
+separate local bundle run. This does not assert new post-merge CI.
+
+**Later local qualification:** candidate
+`24c48863ab3c0847e363990548eda2ede48a52bd` adds one regression per edition: a
+matching pinned manifest alongside a different current model-card revision
+must preserve the historical reviewed card revision, runtime evidence and
+review link. It does not imply that the newer card has been reviewed.
+On that candidate, both local isolated suites passed 639/639, including
+all 15 model-setup tests. The new test performs synthetic metadata reads
+only. [CI 53218108244](https://github.com/i-pp/laf/actions/runs/53218108244)
+independently passed the root suite (639/639) at the same candidate, not the
+separate local bundle suite. These identities describe completed runs on
+the cited commits, not a run retroactively attributed to this later
+documentation correction.
+
+| #43 contract | Source/fixture evidence |
+| --- | --- |
+| Independently reviewed downloadable artifact identity, not discovery | Reviewed manifest match, mutable tag drift, metadata unavailability and placeholder refusal tests. Existing review records source, engine, license, quantization, size and pinned manifest/model-layer identity. |
+| Separate versioned local registry | Import existing engine identity and owner-controlled GGUF, preserve ownership, reject invalid/changed/missing paths and conflicting IDs, distinguish managed versus imported deletion authority. |
+| Non-destructive migration | Verify legacy model identity, preserve original `models.json`, refuse changed/uncertain or conflicting inventory; atomic snapshot publication and interrupted/replaced pointer cases. |
+| Installed, selectable and loaded are distinct | Registry reports `not_queried`; engine inspection uses only inventory/loaded GETs; current Router catalog separately determines selectability. Contradictory states and unavailable Router remain distinct rather than implying readiness. |
+
+These checks qualify the source/fixture implementation. No public manifest
+was refreshed, no weights downloaded, no actual user store registered or
+migrated, and no inference or live Router was contacted. This is not a
+claim about current upstream tag freshness, live model readiness, GPU/CPU
+reference configuration (#44), runtime transition (#60) or integrated
+release acceptance (#61). The issue's fixture requirements have evidence;
+the separate reference acceptance remains unverified.
+
+To reproduce the historical 638-test result, check out the first cited
+source (07f5f71); for the later 639-test result, check out the second
+(24c48863). From the respective checkout, use the documented isolated
+runner:
+
+    python3 -B scripts/source_test_isolation.py --suite root -- --suite full
+    python3 -B scripts/source_test_isolation.py --suite bundle -- --suite full
 
 ## Historical handoff of 2026-12-13
 
