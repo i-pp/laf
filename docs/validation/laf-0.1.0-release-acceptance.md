@@ -399,8 +399,10 @@ endpoint and checks the original job/model/status. The read can durably
 update the receipt's observation status. Its endpoint key is an observation
 of socket/directory and peer identity, not durable backend lifetime
 attestation. The inference Controller currently stores jobs in memory and
-can prune completed jobs on later submission once their age **since creation**
-exceeds 600 seconds. This is not a guaranteed post-completion retention period;
+can prune completed jobs on a later submit attempt once their age **since
+creation** exceeds 600 seconds. Pruning precedes stop/fault, retention
+capacity and queue checks, so even a rejected submit attempt can change
+retained results. This is not a guaranteed post-completion retention period;
 a backend restart can lose volatile results earlier. Source review references:
 [adapter receipt](../../mcp/src/laf_mcp/receipts.py),
 [adapter read](../../mcp/src/laf_mcp/application.py),
@@ -414,8 +416,10 @@ verifies current backend instance, endpoint and model/status/result, and must
 occur within the still-observable lifetime of the original result. Acceptance
 would sample recently completed owned jobs before the transition and read the
 same IDs afterward before expiry within the separately approved verification
-phase, before ordinary workload admission, with no new submission;
-unavailable/stale or mismatched observations fail that fresh-read gate. No fixed retention duration
+phase, before ordinary workload admission. That phase must make zero Router
+submit invocations or attempts, including rejected ones, not merely zero
+admitted/provider jobs. Unavailable/stale or mismatched observations fail
+that fresh-read gate; no attempted submission or replay to recover a result. No fixed retention duration
 is assumed. Historical terminal observations remain historical facts, not proof
 of current physical stop; expired results cannot become proof of no execution.
 An unresolved claim without authoritative settlement blocks the transition.
