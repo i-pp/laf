@@ -353,20 +353,31 @@ The required conceptual ordering is:
    stable namespace and current backend binding before any mutable execution
    state is opened. Qualification remains distinct from authorization.
 2. Durably record a bounded, owner-authorized operation and obtain independent
-   acknowledgment of that record before admitting any work. Distinguish each
-   work claim and its acknowledgment from its later terminal observation.
+   acknowledgment of that record before admitting any work. Each individual
+   work claim must itself be durably recorded, independently acknowledged
+   and verified before its sole dispatch, serialized against namespace
+   admission closure. A lifecycle acknowledgment cannot substitute for a work
+   claim. Distinguish each claim from its later terminal observation.
 3. For a transition, stop new namespace admission and independently acknowledge
    that closure. No successor is eligible while any admitted claim is unknown
    or unsettled. Enumerate prior claims and obtain their authoritative
-   settlement and resource closure evidence; retain original receipt IDs.
+   settlement and resource closure evidence, independently acknowledged for
+   each original claim before selection; retain original receipt IDs.
 4. Recheck authority, unchanged namespace/backend identities, source closure
    and the closed-admission boundary. Record the settled transition decision
    durably, independently acknowledge it, and only then commit the replacement
    selection. Keep admission closed until the exact committed selection and
    its evidence have been independently acknowledged and reopened/verified.
-5. A successor would be eligible only under the separately authorized new
-   lifecycle contract and after fresh validation of that exact acknowledged
-   selection. It would not inherit permission from candidate qualification.
+5. Ordinary successor workload admission would remain closed. Under a
+   separately approved future verification-only scope, the trusted owner
+   coordinator would validate the exact acknowledged selection and perform
+   bounded read-only client and original-ID acceptance observations. Candidate
+   qualification cannot grant even that verification authority. Unavailable,
+   expired or inconsistent fresh observations leave workload admission closed;
+   do not replay a job, infer its outcome or automatically roll back. Only
+   successful independently acknowledged verification and fresh validation of
+   the explicitly authorized lifecycle would make the successor eligible for
+   ordinary workload admission.
 
 The record types (authority, operation/work claim, acknowledgment, terminal
 observation, settlement, committed selection) have different meanings.
@@ -402,8 +413,9 @@ status observations of the same job. Fresh readback uses the original IDs,
 verifies current backend instance, endpoint and model/status/result, and must
 occur within the still-observable lifetime of the original result. Acceptance
 would sample recently completed owned jobs before the transition and read the
-same IDs afterward before expiry, with no new submission; unavailable/stale or
-mismatched observations fail that fresh-read gate. No fixed retention duration
+same IDs afterward before expiry within the separately approved verification
+phase, before ordinary workload admission, with no new submission;
+unavailable/stale or mismatched observations fail that fresh-read gate. No fixed retention duration
 is assumed. Historical terminal observations remain historical facts, not proof
 of current physical stop; expired results cannot become proof of no execution.
 An unresolved claim without authoritative settlement blocks the transition.
