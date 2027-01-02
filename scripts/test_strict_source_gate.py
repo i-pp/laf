@@ -132,7 +132,8 @@ class StrictInventory(unittest.TestCase):
             with self.subTest(pattern=pattern, replacement=replacement, job=job):
                 start, end = 0, len(text)
                 if job is not None:
-                    block = re.search(r'^  ' + re.escape(job) + r':\n.*?(?=^  [\w-]+:\n|\Z)',
+                    block = re.search(r'^( +)' + re.escape(job)
+                                      + r':\n.*?(?=^\1[\w-]+:\n|\Z)',
                                       text, flags=re.M | re.S)
                     self.assertIsNotNone(block)
                     start, end = block.span()
