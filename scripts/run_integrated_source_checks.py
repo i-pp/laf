@@ -40,9 +40,11 @@
 # Modified 2027-01-02: require seven v3 metadata qualification regressions.
 # Modified 2027-01-02: require five more v3 process and limit regressions.
 # Modified 2027-01-02: isolate two fixed CI partitions and check their inventory.
+# Modified 2027-01-02: check required CI steps and failure propagation from either partition.
 
 """Strict supplemental source checks with independent result/inventory refusal guards."""
 import json,sys,unittest
+import re
 from pathlib import Path
 
 def flatten(suite):
@@ -97,13 +99,138 @@ def groups_for(args):
     raise ValueError('Expected no arguments or --ci-partition source|managed')
 
 
+def _require(condition, context):
+    if not condition:
+        raise ValueError('Unexpected Minimum CI workflow: ' + context)
+
+
+def _blocks(lines):
+    """Group siblings by their common space indentation, retaining their children."""
+    _require(isinstance(lines, list) and lines, 'expected an indented block')
+    indent = len(lines[0]) - len(lines[0].lstrip(' '))
+    blocks = []
+    for line in lines:
+        _require(line.startswith(' ' * indent), 'inconsistent indentation')
+        line = line[indent:]
+        if not line.startswith(' '):
+            blocks.append([line])
+        else:
+            blocks[-1].append(line)
+    return blocks
+
+
+def _fields(lines):
+    fields = {}
+    for header, *body in _blocks(lines):
+        match = re.fullmatch(r'([\w-]+):(?: +(.+))?', header, re.ASCII)
+        _require(match is not None, 'expected a plain field')
+        key, value = match.groups()
+        _require(key not in fields, 'duplicate ' + key)
+        if key == 'run' and value == '|':
+            _require(body, 'empty script')
+            prefix = ' ' * (len(body[0]) - len(body[0].lstrip(' ')))
+            _require(all(line.startswith(prefix) for line in body), 'script indentation')
+            value = tuple(line.strip() for line in body)
+        elif key == 'needs':
+            _require(not body and re.fullmatch(r'\[[-\w, ]+\]', value or ''), 'needs list')
+            value = sorted(item.strip() for item in value[1:-1].split(','))
+        elif value is None:
+            _require(body, 'empty ' + key)
+            value = body
+        else:
+            _require(not body, 'unexpected continuation of ' + key)
+        fields[key] = value
+    return fields
+
+
+def _steps(lines):
+    steps = []
+    for header, *body in _blocks(lines):
+        _require(header.startswith('- '), 'expected a step')
+        step = _fields(['  ' + header[2:], *body])
+        name = step.pop('name', '')
+        _require(isinstance(name, str) and re.fullmatch(r'[\w ,.-]*', name), 'step name')
+        for key in ('with', 'env'):
+            if key in step:
+                step[key] = _fields(step[key])
+        steps.append(step)
+    return steps
+
+
+def _require_action(step, repository, inputs=None):
+    action = step.pop('uses', None)
+    _require(isinstance(action, str) and re.fullmatch(re.escape(repository) + '@[0-9a-f]{40}', action)
+             and step == ({} if inputs is None else {'with': inputs}), repository)
+
+
+# An independent expectation for each job. Comparing the two copies alone
+# would accept the same weakened probe in both.
+_ISOLATION = {'shell': 'bash', 'run': (
+    'set -euo pipefail',
+    'sudo apt-get update',
+    'sudo apt-get install --yes --no-install-recommends bubblewrap',
+    'bwrap --version',
+    'help="$(bwrap --help)"',
+    'for option in --ro-bind-fd --size --unshare-all; do',
+    'if ! grep -Fq -- "$option" <<<"$help"; then',
+    'echo "::error::Bubblewrap lacks required option $option"',
+    'exit 1',
+    'fi',
+    'done',
+)}
+
+
 def require_ci_commands(workflow):
-    # Both jobs check this before loading tests. Two managed invocations would
-    # otherwise omit the source partition and the gate oracles themselves.
-    command = '        run: python3 -B scripts/run_integrated_source_checks.py --ci-partition '
-    runs = [line for line in workflow.splitlines() if 'run_integrated_source_checks.py' in line]
-    if runs != [command + 'source', command + 'managed']:
-        raise ValueError('Expected exactly one source and one managed CI invocation')
+    """Catch accidental registration drift before either partition loads tests.
+
+    Only the repository's space-indented block maps, compact "- " steps,
+    plain fields, inline needs list and literal run scripts are supported.
+    Blank lines and comments are insignificant in these particular commands.
+    This is neither a YAML validator nor protection against edited CI code.
+    """
+    lines = [line for raw in workflow.splitlines()
+             if (line := re.sub(r'(^| +)#.*', '', raw).rstrip())]
+    _require(all('\t' not in line for line in lines), 'tab')
+    root = _fields(lines)
+    _require(root.keys() == {'name', 'on', 'permissions', 'jobs'}, 'workflow fields')
+    jobs = _fields(root['jobs'])
+    partitions = {'minimum': 'source', 'managed': 'managed'}
+    _require(jobs.keys() == {*partitions, 'license', 'minimum_ci'}, 'job inventory')
+    script = 'run_integrated_source_checks.py'
+    _require(sum(line.count(script) for line in lines) == 2, 'strict invocation count')
+
+    def checked_steps(key, name, runner, timeout):
+        job = _fields(jobs[key])
+        steps = _steps(job.pop('steps', None))
+        expected = {'name': name, 'runs-on': runner, 'timeout-minutes': timeout}
+        if key == 'minimum_ci':
+            expected.update({'if': '${{ always() }}', 'needs': sorted([*partitions, 'license'])})
+        else:
+            _require_action(steps.pop(0), 'actions/checkout', {'persist-credentials': 'false'})
+        _require(job == expected, key)
+        return steps
+
+    for key, partition in partitions.items():
+        name = 'Minimum source checks' if key == 'minimum' else 'Managed source checks'
+        steps = checked_steps(key, name, 'ubuntu-26.04', '15')
+        strict = {'run': f'python3 -B scripts/{script} --ci-partition {partition}'}
+        _require(all(isinstance(s.get('run'), (str, tuple)) and s.keys() <= {'run', 'shell', 'env'}
+                     for s in steps), key + ' steps')
+        _require(steps.count(_ISOLATION) == 1 and strict in steps
+                 and steps.index(_ISOLATION) < steps.index(strict), key + ' isolation or strict step')
+        _require(key != 'managed' or len(steps) == 2, 'managed steps')
+
+    license_steps = checked_steps('license', 'License policy checks', 'ubuntu-24.04', '5')
+    _require(len(license_steps) == 1, 'license steps')
+    _require_action(license_steps[0], 'i-pp/license-check-ci')
+
+    results = {'SOURCE_RESULT': 'minimum', 'MANAGED_RESULT': 'managed', 'LICENSE_RESULT': 'license'}
+    aggregate = checked_steps('minimum_ci', 'Minimum CI', 'ubuntu-24.04', '2')
+    _require(aggregate == [{
+        'shell': 'bash',
+        'env': {var: '${{ needs.' + job + '.result }}' for var, job in results.items()},
+        'run': ('set -euo pipefail', *(f'test "${var}" = success' for var in results)),
+    }], 'aggregate must require all three successes')
 
 
 def main():

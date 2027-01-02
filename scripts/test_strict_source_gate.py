@@ -21,6 +21,7 @@
 
 # Added 2026-11-12: original portable integrated package preparation.
 # Modified 2027-01-02: pin the strict inventory and required CI job wiring.
+# Modified 2027-01-02: exercise the shared workflow preflight with registration mutations.
 
 """Strict result oracles and static checks of the integrated CI inventory."""
 import re
@@ -104,73 +105,83 @@ class StrictInventory(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 groups_for(args)
 
-    def check_workflow(self, text):
-        # Check the repository's literal job/step layout, without a YAML dependency.
-        jobs = re.split(r'^  ([\w-]+):\n', text.partition('\njobs:\n')[2], flags=re.M)
-        self.assertEqual(jobs[1::2], ['minimum', 'managed', 'license', 'minimum_ci'])
-        source, managed, license_job, aggregate = jobs[2::2]
-        self.assertTrue(license_job.startswith('    name: License policy checks\n'))
-        steps = source.split('      - name: ')
-        self.assertEqual(steps[0], """    name: Minimum source checks
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-""")
-        prerequisite = [s for s in steps if s.startswith('Install hosted source-test isolation prerequisite\n')]
-        self.assertEqual(len(prerequisite), 1)
-        command = '        run: python3 -B scripts/run_integrated_source_checks.py --ci-partition '
-        strict = 'Strict ACK and source-builder checks with negative gate oracles\n' + command + 'source\n'
-        self.assertIn(strict, steps)
-        self.assertLess(steps.index(prerequisite[0]), steps.index(strict))
-        self.assertEqual(text.count('run_integrated_source_checks.py'), 2)
-        self.assertEqual(managed, steps[0].replace('Minimum source', 'Managed source')
-                         + '      - name: ' + prerequisite[0]
-                         + '      - name: Strict managed generation checks\n' + command + 'managed\n\n')
-        self.assertEqual(aggregate, """    name: Minimum CI
-    needs: [minimum, managed, license]
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 2
-    steps:
-      - name: Require all minimum checks to succeed
-        shell: bash
-        env:
-          SOURCE_RESULT: ${{ needs.minimum.result }}
-          MANAGED_RESULT: ${{ needs.managed.result }}
-          LICENSE_RESULT: ${{ needs.license.result }}
-        run: |
-          set -euo pipefail
-          test "$SOURCE_RESULT" = success
-          test "$MANAGED_RESULT" = success
-          test "$LICENSE_RESULT" = success
-""")
-
     def test_registered_jobs_and_aggregate(self):
         text = WORKFLOW.read_text(encoding='utf-8')
         require_ci_commands(text)
-        self.check_workflow(text)
+
+        # Reorder jobs and vary indentation, blank lines, comments and checkout pin.
+        prefix, *jobs = re.split(r'(?m)(?=^ +(?:minimum|managed|license|minimum_ci):)', text)
+        self.assertEqual(len(jobs), 4)
+        formatted = prefix + '\n\n# another job\n'.join(reversed(jobs))
+        formatted = re.sub(r'(?m)^ +', lambda m: '  ' + m.group(), formatted)
+        formatted = re.sub(r'actions/checkout@[0-9a-f]{40}.*',
+                           'actions/checkout@' + 'a' * 40 + ' # updated checkout', formatted)
+        formatted = re.sub(r'needs: +\[.*\]', 'needs: [license, minimum, managed]', formatted)
+        require_ci_commands(formatted)
 
     def test_refuse_incomplete_workflow(self):
-        text = WORKFLOW.read_text(encoding='utf-8')
-        for value in ('managed', 'unknown', ''):
-            with self.subTest(source=value), self.assertRaises(ValueError):
-                require_ci_commands(text.replace('--ci-partition source', '--ci-partition ' + value))
-        for original, replacement in (
-            ('--ci-partition managed', '--ci-partition source'),
-            ('--ci-partition source', '--ci-partition unknown'),
-            ('--ci-partition managed', ''),
-            ('    name: Managed source checks', '    if: false\n    name: Managed source checks'),
-            ('[minimum, managed, license]', '[minimum, license]'),
-            ('always()', 'success()'),
-            ('needs.managed.result', 'needs.minimum.result'),
-            ('test "$SOURCE_RESULT" = success', 'true'),
-            ('test "$MANAGED_RESULT" = success', 'test "$MANAGED_RESULT" != failure'),
-            ('test "$LICENSE_RESULT" = success', 'true'),
-        ):
-            with self.subTest(original=original, replacement=replacement):
-                self.assertIn(original, text)
-                with self.assertRaises(AssertionError):
-                    self.check_workflow(text.replace(original, replacement))
+        # Keep comments and blank lines out of the mutation targets.
+        lines = WORKFLOW.read_text(encoding='utf-8').splitlines()
+        text = '\n'.join(line.split(' #')[0].rstrip() for line in lines
+                         if line.strip() and not line.lstrip().startswith('#'))
+        require_ci_commands(text)
+
+        def reject(pattern, replacement, expected=1):
+            with self.subTest(pattern=pattern, replacement=replacement):
+                changed, count = re.subn(pattern, replacement, text, flags=re.M)
+                self.assertEqual(count, expected)
+                self.assertNotEqual(changed, text)
+                with self.assertRaises(ValueError):
+                    require_ci_commands(changed)
+
+        for partition, other in (('source', 'managed'), ('managed', 'source')):
+            flag = '--ci-partition ' + partition
+            for replacement in ('--ci-partition ' + other, '--ci-partition unknown',
+                                '--ci-partition ', '', flag + ' || true', flag + '; exit 0'):
+                reject(flag, replacement)
+
+        # Swap the commands while keeping both present exactly once.
+        swapped = re.sub(r'--ci-partition (source|managed)',
+                         lambda m: '--ci-partition ' + ('managed' if m[1] == 'source' else 'source'),
+                         text)
+        with self.assertRaises(ValueError):
+            require_ci_commands(swapped)
+
+        for field in ('if: false', 'continue-on-error: true'):
+            for target in ('name: +Minimum source checks', 'name: +Managed source checks',
+                           'name: +License policy checks', 'name: +Minimum CI',
+                           'run: +python3 .*--ci-partition source',
+                           'run: +python3 .*--ci-partition managed',
+                           'uses: +i-pp/license-check-ci@.*', r'env:(?=\n +[A-Z]+_RESULT:)'):
+                reject(r'^( +)(' + target + r')', r'\1' + field + r'\n\1\2')
+            reject(r'^( +)(run: +\|(?=\n +set -euo pipefail\n +sudo apt-get update))',
+                   r'\1' + field + r'\n\1\2', 2)
+
+        source = r'^( +)  (run: .*--ci-partition source.*)'
+        reject(source, r'\1  \2\n\1  \2')  # Duplicate mapping key.
+        reject(source, r'\1  \2\n\1- \2')  # Duplicate step.
+        reject(source, r'\1  \2\n\1    || true')  # Plain scalar continuation.
+        # Also reject another invocation inside an otherwise unrelated source script.
+        reject(source, r'\g<0>\n\1- run: |\n\1    python3 -B scripts/run_integrated_source_checks.py --ci-partition managed')
+        reject(r'^ +- name: .*\n +uses: +i-pp/license-check-ci@.*', '')
+        checker = r'uses: +i-pp/license-check-ci@[0-9a-f]{40}'
+        for replacement in ('run: true', 'uses: other/license-check-ci@' + 'b' * 40,
+                            'uses: i-pp/license-check-ci@main', 'uses: i-pp/license-check-ci@123abcd'):
+            reject(checker, replacement)
+        reject('actions/checkout@', 'other/checkout@', 3)
+        reject('actions/checkout@[0-9a-f]{40}', 'actions/checkout@v7', 3)
+        reject('persist-credentials: +false', 'persist-credentials: true', 3)
+        reject('set -euo pipefail', 'set -uo pipefail', 3)
+        reject('sudo apt-get install .*bubblewrap', 'true', 2)
+        reject('--ro-bind-fd --size --unshare-all', '--size --unshare-all', 2)
+        reject(r'if ! grep -Fq .*; then', 'if false; then', 2)
+        reject('exit 1', 'exit 0', 2)
+        reject(r'needs: +\[.*\]', 'needs: [minimum, license]')
+        reject(r'needs: +\[.*\]', 'needs: [minimum, managed, license, license]')
+        reject(r'always\(\)', 'success()')
+        reject(r'needs\.managed\.result', 'needs.minimum.result')
+        for var in ('SOURCE_RESULT', 'MANAGED_RESULT', 'LICENSE_RESULT'):
+            success = f'test "${var}" = success'
+            reject(re.escape(success), 'true')
+            reject(re.escape(success), success.replace('= success', '!= failure'))
+            reject(re.escape(success), success + ' || true')
