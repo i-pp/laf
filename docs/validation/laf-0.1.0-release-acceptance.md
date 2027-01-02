@@ -344,8 +344,11 @@ successor admission. The owner must be able to enumerate all outstanding
 work at that boundary, reconcile each against original IDs, and prove all
 owned frontend workers, children and handles have settled. A separate
 uncoordinated entrance or unprovable backend activity would refuse transition;
-never assume that a single frontend drain closes all admission. Shared
-providers which cannot satisfy this contract remain outside the first scope.
+never assume that a single frontend drain closes all admission. Where a
+backend's result-retention domain spans multiple namespaces or routes, the
+verification boundary must cover that entire domain, not just the target
+frontend or namespace. Shared providers which cannot assure this contract
+remain outside the first scope.
 
 The required conceptual ordering is:
 
@@ -416,11 +419,17 @@ verifies current backend instance, endpoint and model/status/result, and must
 occur within the still-observable lifetime of the original result. Acceptance
 would sample recently completed owned jobs before the transition and read the
 same IDs afterward before expiry within the separately approved verification
-phase, before ordinary workload admission. That phase must make zero Router
-submit invocations or attempts, including rejected ones, not merely zero
-admitted/provider jobs. Unavailable/stale or mismatched observations fail
-that fresh-read gate; no attempted submission or replay to recover a result. No fixed retention duration
-is assumed. Historical terminal observations remain historical facts, not proof
+phase, before ordinary workload admission. That entire phase requires zero
+submit invocations or attempts, including rejected ones, across every route
+and participant affecting the same backend result-retention domain, not merely
+zero admitted/provider jobs for the target namespace. The current Controller
+retains jobs globally; both its `/v1/jobs` and `/v1/chat/completions` routes
+call `submit()` and can prune completed records. See the
+[HTTP handler](../../inference/laf_service/server.py). A backend with an
+uncoordinated route or participant that cannot provide this boundary remains
+outside the first scope. Unavailable/stale or mismatched observations fail
+that fresh-read gate; no attempted submission or replay to recover a result.
+No fixed retention duration is assumed. Historical terminal observations remain historical facts, not proof
 of current physical stop; expired results cannot become proof of no execution.
 An unresolved claim without authoritative settlement blocks the transition.
 Long-term backend result persistence is a separate future contract.
