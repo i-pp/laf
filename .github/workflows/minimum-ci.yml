@@ -24,6 +24,7 @@
 # Modified 2026-11-15: provision FD-bind-capable Bubblewrap on the hosted source runner.
 # Modified 2026-11-15: create protected SDK test fixtures with an explicit caller umask.
 # Modified 2026-11-21: check the LAF Python runtime minimum before the source tests.
+# Modified 2027-01-02: require both isolated strict partitions in Minimum CI.
 
 name: Minimum source CI
 
@@ -201,7 +202,7 @@ jobs:
               raise SystemExit('Incomplete or non-green operator tests')
           PYCODE
       - name: Strict ACK and source-builder checks with negative gate oracles
-        run: python3 -B scripts/run_integrated_source_checks.py
+        run: python3 -B scripts/run_integrated_source_checks.py --ci-partition source
       - name: Verify portable integrated package source without services
         run: python3 -B packaging/run_packaging_checks.py
       - name: Check installed-acceptance interruption and refusal logic offline
@@ -225,6 +226,31 @@ jobs:
       - name: Check protected policy metadata and read-open boundaries offline
         run: python3 -B scripts/source_test_isolation.py --suite focused --module test_resource_policy_file_pins --expected-tests 5
 
+  managed:
+    name: Managed source checks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install hosted source-test isolation prerequisite
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap
+          bwrap --version
+          help="$(bwrap --help)"
+          for option in --ro-bind-fd --size --unshare-all; do
+            if ! grep -Fq -- "$option" <<<"$help"; then
+              echo "::error::Bubblewrap lacks required option $option"
+              exit 1
+            fi
+          done
+      - name: Strict managed generation checks
+        run: python3 -B scripts/run_integrated_source_checks.py --ci-partition managed
+
   license:
     name: License policy checks
     runs-on: ubuntu-24.04
@@ -237,7 +263,7 @@ jobs:
         uses: i-pp/license-check-ci@f6f00d79e73562ae7d200abac986b2e9ce72252d
   minimum_ci:
     name: Minimum CI
-    needs: [minimum, license]
+    needs: [minimum, managed, license]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -246,8 +272,10 @@ jobs:
         shell: bash
         env:
           SOURCE_RESULT: ${{ needs.minimum.result }}
+          MANAGED_RESULT: ${{ needs.managed.result }}
           LICENSE_RESULT: ${{ needs.license.result }}
         run: |
           set -euo pipefail
           test "$SOURCE_RESULT" = success
+          test "$MANAGED_RESULT" = success
           test "$LICENSE_RESULT" = success

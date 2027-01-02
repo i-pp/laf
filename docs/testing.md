@@ -23,6 +23,7 @@ Scope: This notice applies only to the project-authored metadata or documentatio
 -->
 
 <!-- Modified 2026-11-10: relocate the root README's software-test commands and result-accounting contract. -->
+<!-- Modified 2027-01-02: document full strict accounting and the two required hosted partitions. -->
 
 # Testing the source preview
 
@@ -127,6 +128,33 @@ immutable origin conflicts, uncertainty/forgery refusal and bounded read-only
 ledger proof. A binding test that prearranges task ownership is not a substitute
 for this composed submission path. No socket or model is used.
 
+
+## Strict integrated checks in CI
+
+Run `python3 -B scripts/run_integrated_source_checks.py` without arguments for
+the full local check. It loads all 15 groups in order in one isolated process
+with a single 600-second limit and reports the full JSON summary. A timeout
+leaves the run incomplete.
+
+The [Minimum source CI workflow](../.github/workflows/minimum-ci.yml) splits
+that same inventory into two fixed commands. Each job has a 15-minute limit
+and starts its own isolated strict run with the same 600-second limit.
+
+| Job | Strict command | Inventory |
+| --- | --- | --- |
+| Minimum source checks | `python3 -B scripts/run_integrated_source_checks.py --ci-partition source` | All 14 groups except managed generation, in original order |
+| Managed source checks | `python3 -B scripts/run_integrated_source_checks.py --ci-partition managed` | The entire `test_managed_generation` module |
+
+At the split, the source partition retains all 899 prior cases and adds five
+inventory and workflow checks to the nine gate oracles. Managed retains all 66
+cases. Each group must load exactly its expected number of unique tests and
+run them all with zero failures, errors, skips, expected failures or unexpected
+successes. The isolation guard must also pass. Partition JSON identifies
+`ci_partition` and reports only the groups that ran.
+
+The always-run **Minimum CI** job requires success from both jobs and
+**License policy checks**. A missing result, cancellation, skip or failure
+cannot satisfy the gate. These offline checks leave product acceptance unchanged.
 
 ## Isolated source tests
 
