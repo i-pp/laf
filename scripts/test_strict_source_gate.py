@@ -117,6 +117,8 @@ class StrictInventory(unittest.TestCase):
         formatted = re.sub(r'actions/checkout@[0-9a-f]{40}.*',
                            'actions/checkout@' + 'a' * 40 + ' # updated checkout', formatted)
         formatted = re.sub(r'needs: +\[.*\]', 'needs: [license, minimum, managed]', formatted)
+        formatted = re.sub(r'(?m)^( +)- name:[^\n]*\n +uses: (i-pp/license-check-ci@[^\n]+)',
+                           r'\1- uses: \2', formatted)
         require_ci_commands(formatted)
 
     def test_refuse_incomplete_workflow(self):
@@ -126,9 +128,16 @@ class StrictInventory(unittest.TestCase):
                          if line.strip() and not line.lstrip().startswith('#'))
         require_ci_commands(text)
 
-        def reject(pattern, replacement, expected=1):
-            with self.subTest(pattern=pattern, replacement=replacement):
-                changed, count = re.subn(pattern, replacement, text, flags=re.M)
+        def reject(pattern, replacement, expected=1, *, job=None):
+            with self.subTest(pattern=pattern, replacement=replacement, job=job):
+                start, end = 0, len(text)
+                if job is not None:
+                    block = re.search(r'^  ' + re.escape(job) + r':\n.*?(?=^  [\w-]+:\n|\Z)',
+                                      text, flags=re.M | re.S)
+                    self.assertIsNotNone(block)
+                    start, end = block.span()
+                changed_block, count = re.subn(pattern, replacement, text[start:end], flags=re.M)
+                changed = text[:start] + changed_block + text[end:]
                 self.assertEqual(count, expected)
                 self.assertNotEqual(changed, text)
                 with self.assertRaises(ValueError):
@@ -149,13 +158,23 @@ class StrictInventory(unittest.TestCase):
 
         for field in ('if: false', 'continue-on-error: true'):
             for target in ('name: +Minimum source checks', 'name: +Managed source checks',
-                           'name: +License policy checks', 'name: +Minimum CI',
+                           'name: +License policy checks',
                            'run: +python3 .*--ci-partition source',
                            'run: +python3 .*--ci-partition managed',
-                           'uses: +i-pp/license-check-ci@.*', r'env:(?=\n +[A-Z]+_RESULT:)'):
+                           r'env:(?=\n +[A-Z]+_RESULT:)'):
                 reject(r'^( +)(' + target + r')', r'\1' + field + r'\n\1\2')
-            reject(r'^( +)(run: +\|(?=\n +set -euo pipefail\n +sudo apt-get update))',
-                   r'\1' + field + r'\n\1\2', 2)
+            # The license action may have a presentation name or use a compact step.
+            reject(r'^( +)(- )?(uses: +i-pp/license-check-ci@.*)',
+                   lambda m: m[1] + (m[2] or '') + field + '\n' + m[1]
+                   + ('  ' if m[2] else '') + m[3], job='license')
+            for job in ('minimum', 'managed'):
+                reject(r'^( +)(run: +\|(?=\n +set -euo pipefail\n +sudo apt-get update))',
+                       r'\1' + field + r'\n\1\2', job=job)
+        # Independently test the aggregate condition and failure propagation,
+        # rather than merely provoking a duplicate mapping key.
+        reject(r'if: +\$\{\{ always\(\) \}\}', 'if: false', job='minimum_ci')
+        reject(r'^( +)(name: +Minimum CI)', r'\1continue-on-error: true\n\1\2', job='minimum_ci')
+        reject(r'^( +)(if: +\$\{\{ always\(\) \}\})', r'\1\2\n\1if: false', job='minimum_ci')
 
         source = r'^( +)  (run: .*--ci-partition source.*)'
         reject(source, r'\1  \2\n\1  \2')  # Duplicate mapping key.
@@ -163,19 +182,23 @@ class StrictInventory(unittest.TestCase):
         reject(source, r'\1  \2\n\1    || true')  # Plain scalar continuation.
         # Also reject another invocation inside an otherwise unrelated source script.
         reject(source, r'\g<0>\n\1- run: |\n\1    python3 -B scripts/run_integrated_source_checks.py --ci-partition managed')
-        reject(r'^ +- name: .*\n +uses: +i-pp/license-check-ci@.*', '')
+        reject(r'^ +- (?:name:[^\n]*\n +)?uses: +i-pp/license-check-ci@[^\n]*$', '', job='license')
         checker = r'uses: +i-pp/license-check-ci@[0-9a-f]{40}'
         for replacement in ('run: true', 'uses: other/license-check-ci@' + 'b' * 40,
                             'uses: i-pp/license-check-ci@main', 'uses: i-pp/license-check-ci@123abcd'):
             reject(checker, replacement)
-        reject('actions/checkout@', 'other/checkout@', 3)
-        reject('actions/checkout@[0-9a-f]{40}', 'actions/checkout@v7', 3)
-        reject('persist-credentials: +false', 'persist-credentials: true', 3)
-        reject('set -euo pipefail', 'set -uo pipefail', 3)
-        reject('sudo apt-get install .*bubblewrap', 'true', 2)
-        reject('--ro-bind-fd --size --unshare-all', '--size --unshare-all', 2)
-        reject(r'if ! grep -Fq .*; then', 'if false; then', 2)
-        reject('exit 1', 'exit 0', 2)
+        for job in ('minimum', 'managed', 'license'):
+            reject('actions/checkout@', 'other/checkout@', job=job)
+            reject('actions/checkout@[0-9a-f]{40}', 'actions/checkout@v7', job=job)
+            reject('persist-credentials: +false', 'persist-credentials: true', job=job)
+        for job in ('minimum', 'managed'):
+            reject(r'set -euo pipefail(?=\n +sudo apt-get update)', 'set -uo pipefail', job=job)
+            reject('sudo apt-get install .*bubblewrap', 'true', job=job)
+            reject('--ro-bind-fd --size --unshare-all', '--size --unshare-all', job=job)
+            reject(r'if ! grep -Fq .*; then(?=\n +echo "::error::Bubblewrap)', 'if false; then', job=job)
+            reject(r'(echo "::error::Bubblewrap lacks required option \$option"\n +)exit 1',
+                   r'\1exit 0', job=job)
+        reject('set -euo pipefail', 'set -uo pipefail', job='minimum_ci')
         reject(r'needs: +\[.*\]', 'needs: [minimum, license]')
         reject(r'needs: +\[.*\]', 'needs: [minimum, managed, license, license]')
         reject(r'always\(\)', 'success()')
